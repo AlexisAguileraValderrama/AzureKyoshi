@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -15,7 +14,10 @@ public sealed record MicrosoftLearnModuleContent(
     string ResolvedTitle,
     string ContentText,
     List<StudyModuleSourceDto> Sources,
-    bool RetrievedViaMcp);
+    bool RetrievedViaMcp,
+    string? ModuleUrl = null,
+    string? ExerciseUrl = null,
+    string? ExerciseTitle = null);
 
 public interface IMicrosoftLearnService
 {
@@ -33,6 +35,11 @@ public sealed partial class MicrosoftLearnMcpService(
 {
     private const int MaxContentCharacters = 28_000;
 
+    // Lightweight in-memory cache of the public Microsoft Learn modules catalog (refreshed every 6 hours)
+    private static readonly SemaphoreSlim CatalogLock = new(1, 1);
+    private static List<CatalogModuleEntry>? _cachedModules;
+    private static DateTime _catalogLoadedAtUtc = DateTime.MinValue;
+
     public async Task<MicrosoftLearnModuleContent> FetchModuleContentAsync(
         string moduleName,
         string? certificationCode,
@@ -44,13 +51,24 @@ public sealed partial class MicrosoftLearnMcpService(
             ? $"Azure {trimmedModule}"
             : $"Azure {certificationCode.Trim()} {trimmedModule}";
 
+        // 0. Resolve official Microsoft Learn training module URL & Exercise unit link via Learn Catalog API
+        CatalogResolvedLinks? catalogLinks = null;
+        try
+        {
+            catalogLinks = await ResolveOfficialCatalogLinksAsync(trimmedModule, certificationCode, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Could not resolve Microsoft Learn Catalog links for '{Module}'.", trimmedModule);
+        }
+
         // 1. Primary path: Official Microsoft Learn MCP Server (Streamable HTTP)
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(opts.TimeoutSeconds));
 
-            var mcpResult = await FetchViaMcpAsync(trimmedModule, searchQuery, opts, timeoutCts.Token);
+            var mcpResult = await FetchViaMcpAsync(trimmedModule, searchQuery, opts, catalogLinks, timeoutCts.Token);
             if (mcpResult is not null && !string.IsNullOrWhiteSpace(mcpResult.ContentText))
             {
                 return mcpResult;
@@ -58,21 +76,36 @@ public sealed partial class MicrosoftLearnMcpService(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "Microsoft Learn MCP request failed for '{Module}'. Falling back to Learn Catalog API.", trimmedModule);
+            logger.LogWarning(ex, "Microsoft Learn MCP request failed for '{Module}'. Falling back to Learn Catalog metadata.", trimmedModule);
         }
 
-        // 2. Secondary fallback: Microsoft Learn public Catalog API
-        try
+        // 2. Secondary fallback: Use resolved Microsoft Learn Catalog summary & unit metadata
+        if (catalogLinks is not null)
         {
-            var catalogResult = await FetchViaLearnCatalogAsync(trimmedModule, certificationCode, cancellationToken);
-            if (catalogResult is not null)
+            var sb = new StringBuilder();
+            sb.AppendLine($"## {catalogLinks.Title}");
+            sb.AppendLine($"Module URL: {catalogLinks.ModuleUrl}");
+            if (!string.IsNullOrWhiteSpace(catalogLinks.ExerciseUrl))
             {
-                return catalogResult;
+                sb.AppendLine($"Exercise URL: {catalogLinks.ExerciseUrl} ({catalogLinks.ExerciseTitle})");
             }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            logger.LogWarning(ex, "Microsoft Learn Catalog fallback failed for '{Module}'.", trimmedModule);
+            sb.AppendLine();
+            sb.AppendLine(catalogLinks.Summary);
+
+            var sources = new List<StudyModuleSourceDto> { new(catalogLinks.Title, catalogLinks.ModuleUrl) };
+            if (!string.IsNullOrWhiteSpace(catalogLinks.ExerciseUrl))
+            {
+                sources.Add(new StudyModuleSourceDto(catalogLinks.ExerciseTitle ?? "Hands-on Exercise", catalogLinks.ExerciseUrl));
+            }
+
+            return new MicrosoftLearnModuleContent(
+                ResolvedTitle: catalogLinks.Title,
+                ContentText: Truncate(sb.ToString(), MaxContentCharacters),
+                Sources: sources,
+                RetrievedViaMcp: false,
+                ModuleUrl: catalogLinks.ModuleUrl,
+                ExerciseUrl: catalogLinks.ExerciseUrl,
+                ExerciseTitle: catalogLinks.ExerciseTitle);
         }
 
         // 3. Offline / sandboxed graceful fallback
@@ -89,13 +122,15 @@ public sealed partial class MicrosoftLearnMcpService(
             ResolvedTitle: trimmedModule,
             ContentText: fallbackText,
             Sources: [new StudyModuleSourceDto($"Microsoft Learn Search: {trimmedModule}", fallbackUrl)],
-            RetrievedViaMcp: false);
+            RetrievedViaMcp: false,
+            ModuleUrl: fallbackUrl);
     }
 
     private async Task<MicrosoftLearnModuleContent?> FetchViaMcpAsync(
         string moduleName,
         string searchQuery,
         MicrosoftLearnMcpOptions opts,
+        CatalogResolvedLinks? catalogLinks,
         CancellationToken ct)
     {
         var transport = new HttpClientTransport(new HttpClientTransportOptions
@@ -119,101 +154,478 @@ public sealed partial class MicrosoftLearnMcpService(
                 t.Name.Contains("fetch", StringComparison.OrdinalIgnoreCase));
 
         var sources = new List<StudyModuleSourceDto>();
+        var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var contentBuilder = new StringBuilder();
-        var resolvedTitle = moduleName;
+        var resolvedTitle = catalogLinks?.Title ?? moduleName;
+        var moduleUrl = catalogLinks?.ModuleUrl;
+        var exerciseUrl = catalogLinks?.ExerciseUrl;
+        var exerciseTitle = catalogLinks?.ExerciseTitle;
+
+        void AddSource(string title, string url)
+        {
+            var cleaned = StripTrackingParams(url);
+            if (TryValidateLearnUrl(cleaned, out _) && seenUrls.Add(cleaned))
+            {
+                sources.Add(new StudyModuleSourceDto(string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(cleaned) : title, cleaned));
+            }
+        }
 
         // If user directly pasted a Microsoft Learn HTTPS URL, fetch it first
-        if (TryValidateLearnUrl(moduleName, out var directUri) &&
-            fetchTool is not null)
+        if (TryValidateLearnUrl(moduleName, out var directUri) && fetchTool is not null)
         {
-            var fetched = await CallMcpToolAsync(client, fetchTool.Name, ResolveSingleParamArg(fetchTool, directUri.ToString(), "url"), ct);
+            var cleanDirect = StripTrackingParams(directUri.ToString());
+            var fetched = await CallMcpToolAsync(client, fetchTool.Name, ResolveSingleParamArg(fetchTool, cleanDirect, "url"), ct);
             if (!string.IsNullOrWhiteSpace(fetched))
             {
-                sources.Add(new StudyModuleSourceDto(ExtractTitleFromMarkdown(fetched) ?? moduleName, directUri.ToString()));
-                resolvedTitle = ExtractTitleFromMarkdown(fetched) ?? moduleName;
+                var extractedTitle = ExtractTitleFromMarkdown(fetched) ?? resolvedTitle;
+                AddSource(extractedTitle, cleanDirect);
+                moduleUrl ??= cleanDirect;
+                TryDetectExerciseFromMarkdown(fetched, moduleUrl, ref exerciseUrl, ref exerciseTitle);
+
                 contentBuilder.AppendLine(fetched);
                 return new MicrosoftLearnModuleContent(
-                    resolvedTitle,
-                    Truncate(contentBuilder.ToString(), MaxContentCharacters),
-                    sources,
-                    RetrievedViaMcp: true);
+                    ResolvedTitle: extractedTitle,
+                    ContentText: Truncate(contentBuilder.ToString(), MaxContentCharacters),
+                    Sources: sources,
+                    RetrievedViaMcp: true,
+                    ModuleUrl: moduleUrl,
+                    ExerciseUrl: exerciseUrl,
+                    ExerciseTitle: exerciseTitle);
+            }
+        }
+
+        // If Catalog API resolved the exact official training module page, seed it and fetch via MCP first
+        if (catalogLinks is not null)
+        {
+            AddSource(catalogLinks.Title, catalogLinks.ModuleUrl);
+            if (!string.IsNullOrWhiteSpace(catalogLinks.ExerciseUrl))
+            {
+                AddSource(catalogLinks.ExerciseTitle ?? "Hands-on Exercise", catalogLinks.ExerciseUrl);
+            }
+
+            if (fetchTool is not null)
+            {
+                try
+                {
+                    var modulePage = await CallMcpToolAsync(
+                        client,
+                        fetchTool.Name,
+                        ResolveSingleParamArg(fetchTool, catalogLinks.ModuleUrl, "url"),
+                        ct);
+
+                    if (!string.IsNullOrWhiteSpace(modulePage))
+                    {
+                        contentBuilder.AppendLine($"## Official Microsoft Learn Module: {catalogLinks.Title}");
+                        contentBuilder.AppendLine($"Module URL: {catalogLinks.ModuleUrl}");
+                        contentBuilder.AppendLine(modulePage);
+                        contentBuilder.AppendLine();
+                        TryDetectExerciseFromMarkdown(modulePage, catalogLinks.ModuleUrl, ref exerciseUrl, ref exerciseTitle);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(ex, "Could not fetch catalog module page {Url} via MCP.", catalogLinks.ModuleUrl);
+                }
             }
         }
 
         if (searchTool is null)
         {
+            if (contentBuilder.Length > 0)
+            {
+                return new MicrosoftLearnModuleContent(
+                    resolvedTitle,
+                    Truncate(contentBuilder.ToString(), MaxContentCharacters),
+                    sources,
+                    RetrievedViaMcp: true,
+                    ModuleUrl: moduleUrl,
+                    ExerciseUrl: exerciseUrl,
+                    ExerciseTitle: exerciseTitle);
+            }
+
             logger.LogWarning("Microsoft Learn MCP server did not advertise a docs search tool.");
             return null;
         }
 
         var searchArgs = ResolveSearchArgs(searchTool, searchQuery);
         var searchRaw = await CallMcpToolAsync(client, searchTool.Name, searchArgs, ct);
-        if (string.IsNullOrWhiteSpace(searchRaw))
+        if (!string.IsNullOrWhiteSpace(searchRaw))
+        {
+            var discoveredLinks = ExtractLearnSources(searchRaw);
+            foreach (var link in discoveredLinks.Take(6))
+            {
+                AddSource(link.Title, link.Url);
+            }
+
+            // Use MCP training module URL if catalog lookup didn't find one
+            if (string.IsNullOrWhiteSpace(moduleUrl))
+            {
+                var trainingModuleLink = discoveredLinks.FirstOrDefault(l =>
+                    l.Url.Contains("/training/modules/", StringComparison.OrdinalIgnoreCase));
+                moduleUrl = trainingModuleLink?.Url ?? discoveredLinks.FirstOrDefault()?.Url;
+
+                if (trainingModuleLink is not null &&
+                    !string.IsNullOrWhiteSpace(trainingModuleLink.Title) &&
+                    trainingModuleLink.Title.Length >= 5 &&
+                    catalogLinks is null)
+                {
+                    resolvedTitle = trainingModuleLink.Title;
+                }
+            }
+
+            // Detect exercise link from MCP search results if not yet found
+            if (string.IsNullOrWhiteSpace(exerciseUrl))
+            {
+                var exLink = discoveredLinks.FirstOrDefault(l => IsExerciseLink(l.Url, l.Title));
+                if (exLink is not null)
+                {
+                    exerciseUrl = exLink.Url;
+                    exerciseTitle = exLink.Title;
+                }
+            }
+
+            contentBuilder.AppendLine("## Microsoft Learn Search Excerpts");
+            contentBuilder.AppendLine(searchRaw);
+            contentBuilder.AppendLine();
+
+            if (fetchTool is not null && discoveredLinks.Count > 0)
+            {
+                foreach (var source in discoveredLinks.Take(Math.Clamp(opts.MaxFetchedDocs, 1, 4)))
+                {
+                    if (contentBuilder.Length >= MaxContentCharacters)
+                    {
+                        break;
+                    }
+
+                    if (catalogLinks is not null &&
+                        source.Url.Equals(catalogLinks.ModuleUrl, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var pageText = await CallMcpToolAsync(
+                            client,
+                            fetchTool.Name,
+                            ResolveSingleParamArg(fetchTool, source.Url, "url"),
+                            ct);
+
+                        if (!string.IsNullOrWhiteSpace(pageText))
+                        {
+                            contentBuilder.AppendLine($"## Official Documentation: {source.Title}");
+                            contentBuilder.AppendLine($"Source: {source.Url}");
+                            contentBuilder.AppendLine(pageText);
+                            contentBuilder.AppendLine();
+                            TryDetectExerciseFromMarkdown(pageText, moduleUrl, ref exerciseUrl, ref exerciseTitle);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(ex, "Could not fetch full doc page {Url} via MCP.", source.Url);
+                    }
+                }
+            }
+        }
+
+        if (contentBuilder.Length == 0)
         {
             return null;
         }
 
-        var discoveredLinks = ExtractLearnSources(searchRaw);
-        if (discoveredLinks.Count > 0)
-        {
-            sources.AddRange(discoveredLinks.Take(6));
-            if (!string.IsNullOrWhiteSpace(discoveredLinks[0].Title) &&
-                discoveredLinks[0].Title.Length >= 5 &&
-                !discoveredLinks[0].Title.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            {
-                resolvedTitle = discoveredLinks[0].Title;
-            }
-        }
-
-        contentBuilder.AppendLine("## Microsoft Learn Search Excerpts");
-        contentBuilder.AppendLine(searchRaw);
-        contentBuilder.AppendLine();
-
-        // Fetch full page content for top official docs via microsoft_docs_fetch
-        if (fetchTool is not null && discoveredLinks.Count > 0)
-        {
-            foreach (var source in discoveredLinks.Take(Math.Clamp(opts.MaxFetchedDocs, 1, 4)))
-            {
-                if (contentBuilder.Length >= MaxContentCharacters)
-                {
-                    break;
-                }
-
-                try
-                {
-                    var pageText = await CallMcpToolAsync(
-                        client,
-                        fetchTool.Name,
-                        ResolveSingleParamArg(fetchTool, source.Url, "url"),
-                        ct);
-
-                    if (!string.IsNullOrWhiteSpace(pageText))
-                    {
-                        contentBuilder.AppendLine($"## Official Documentation: {source.Title}");
-                        contentBuilder.AppendLine($"Source: {source.Url}");
-                        contentBuilder.AppendLine(pageText);
-                        contentBuilder.AppendLine();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(ex, "Could not fetch full doc page {Url} via MCP.", source.Url);
-                }
-            }
-        }
-
         if (sources.Count == 0)
         {
-            sources.Add(new StudyModuleSourceDto(
-                $"Microsoft Learn: {moduleName}",
-                $"https://learn.microsoft.com/en-us/search/?terms={Uri.EscapeDataString(searchQuery)}"));
+            var fallbackSearch = $"https://learn.microsoft.com/en-us/search/?terms={Uri.EscapeDataString(searchQuery)}";
+            AddSource($"Microsoft Learn: {moduleName}", fallbackSearch);
+            moduleUrl ??= fallbackSearch;
         }
 
         return new MicrosoftLearnModuleContent(
             ResolvedTitle: resolvedTitle,
             ContentText: Truncate(contentBuilder.ToString(), MaxContentCharacters),
             Sources: sources,
-            RetrievedViaMcp: true);
+            RetrievedViaMcp: true,
+            ModuleUrl: moduleUrl is null ? null : StripTrackingParams(moduleUrl),
+            ExerciseUrl: exerciseUrl is null ? null : StripTrackingParams(exerciseUrl),
+            ExerciseTitle: exerciseTitle);
+    }
+
+    private async Task<CatalogResolvedLinks?> ResolveOfficialCatalogLinksAsync(
+        string moduleName,
+        string? certificationCode,
+        CancellationToken ct)
+    {
+        var catalog = await GetOrLoadCatalogModulesAsync(ct);
+        if (catalog.Count == 0)
+        {
+            return null;
+        }
+
+        var normalizedQuery = NormalizeForMatch(moduleName);
+        CatalogModuleEntry? bestMatch = null;
+
+        // 1. Direct URL match if user pasted a learn.microsoft.com/training/modules/... URL
+        if (TryValidateLearnUrl(moduleName, out var directUri))
+        {
+            var cleanDirect = StripTrackingParams(directUri.ToString()).TrimEnd('/');
+            bestMatch = catalog.FirstOrDefault(m =>
+                m.CleanUrl.TrimEnd('/').Equals(cleanDirect, StringComparison.OrdinalIgnoreCase) ||
+                cleanDirect.StartsWith(m.CleanUrl.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 2. Exact title match (handles all AI-103 Study Plan selections instantaneously!)
+        bestMatch ??= catalog.FirstOrDefault(m =>
+            NormalizeForMatch(m.Title).Equals(normalizedQuery, StringComparison.Ordinal));
+
+        // 3. Contains / high-confidence keyword match
+        if (bestMatch is null)
+        {
+            var keywords = Tokenize(moduleName + " " + certificationCode);
+            var scored = catalog
+                .Select(m =>
+                {
+                    var normTitle = NormalizeForMatch(m.Title);
+                    var score = 0;
+                    if (normTitle.Contains(normalizedQuery, StringComparison.Ordinal) ||
+                        normalizedQuery.Contains(normTitle, StringComparison.Ordinal))
+                    {
+                        score += 25;
+                    }
+
+                    var titleHits = keywords.Count(k => m.Title.Contains(k, StringComparison.OrdinalIgnoreCase));
+                    var summaryHits = keywords.Count(k => m.Summary.Contains(k, StringComparison.OrdinalIgnoreCase));
+                    score += (titleHits * 4) + summaryHits;
+                    return (Entry: m, Score: score, TitleHits: titleHits);
+                })
+                .Where(x => x.Score >= 8 && (x.TitleHits >= 2 || x.Score >= 25))
+                .OrderByDescending(x => x.Score)
+                .FirstOrDefault();
+
+            bestMatch = scored.Entry;
+        }
+
+        if (bestMatch is null)
+        {
+            return null;
+        }
+
+        string? exerciseUrl = null;
+        string? exerciseTitle = null;
+
+        // Inspect module units for an exercise / lab / challenge unit
+        var exerciseUnitUid = bestMatch.UnitUids.FirstOrDefault(IsExerciseUnitUid);
+        if (!string.IsNullOrWhiteSpace(exerciseUnitUid))
+        {
+            var unitInfo = await FetchCatalogUnitAsync(exerciseUnitUid, ct);
+            if (unitInfo is not null)
+            {
+                exerciseUrl = unitInfo.Value.Url;
+                exerciseTitle = unitInfo.Value.Title;
+            }
+            else
+            {
+                // Fallback URL construction from unit UID tail segment (e.g. "...4-exercise-...")
+                var slug = exerciseUnitUid.Split('.').LastOrDefault();
+                if (!string.IsNullOrWhiteSpace(slug))
+                {
+                    exerciseUrl = $"{bestMatch.CleanUrl.TrimEnd('/')}/{slug}";
+                    exerciseTitle = HumanizeUrlTitle(exerciseUrl);
+                }
+            }
+        }
+
+        return new CatalogResolvedLinks(
+            Title: bestMatch.Title,
+            Summary: bestMatch.Summary,
+            ModuleUrl: bestMatch.CleanUrl,
+            ExerciseUrl: exerciseUrl,
+            ExerciseTitle: exerciseTitle);
+    }
+
+    private async Task<List<CatalogModuleEntry>> GetOrLoadCatalogModulesAsync(CancellationToken ct)
+    {
+        if (_cachedModules is not null && DateTime.UtcNow - _catalogLoadedAtUtc < TimeSpan.FromHours(6))
+        {
+            return _cachedModules;
+        }
+
+        await CatalogLock.WaitAsync(ct);
+        try
+        {
+            if (_cachedModules is not null && DateTime.UtcNow - _catalogLoadedAtUtc < TimeSpan.FromHours(6))
+            {
+                return _cachedModules;
+            }
+
+            var http = httpClientFactory.CreateClient("MicrosoftLearnCatalog");
+            using var response = await http.GetAsync(
+                "https://learn.microsoft.com/api/catalog/?locale=en-us&type=modules",
+                ct);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return _cachedModules ?? [];
+            }
+
+            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("modules", out var modules) || modules.ValueKind != JsonValueKind.Array)
+            {
+                return _cachedModules ?? [];
+            }
+
+            var list = new List<CatalogModuleEntry>();
+            foreach (var item in modules.EnumerateArray())
+            {
+                var uid = item.TryGetProperty("uid", out var uIdProp) ? uIdProp.GetString() ?? "" : "";
+                var title = item.TryGetProperty("title", out var tProp) ? tProp.GetString() ?? "" : "";
+                var summary = item.TryGetProperty("summary", out var sProp) ? sProp.GetString() ?? "" : "";
+                var rawUrl = item.TryGetProperty("url", out var urlProp) ? urlProp.GetString() ?? "" : "";
+                var cleanUrl = StripTrackingParams(rawUrl);
+
+                if (string.IsNullOrWhiteSpace(title) || !TryValidateLearnUrl(cleanUrl, out _))
+                {
+                    continue;
+                }
+
+                var unitUids = new List<string>();
+                if (item.TryGetProperty("units", out var unitsProp) && unitsProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var unitEl in unitsProp.EnumerateArray())
+                    {
+                        if (unitEl.ValueKind == JsonValueKind.String)
+                        {
+                            var str = unitEl.GetString();
+                            if (!string.IsNullOrWhiteSpace(str)) unitUids.Add(str);
+                        }
+                        else if (unitEl.ValueKind == JsonValueKind.Object &&
+                                 unitEl.TryGetProperty("uid", out var nestedUid) &&
+                                 nestedUid.ValueKind == JsonValueKind.String)
+                        {
+                            var str = nestedUid.GetString();
+                            if (!string.IsNullOrWhiteSpace(str)) unitUids.Add(str);
+                        }
+                    }
+                }
+
+                list.Add(new CatalogModuleEntry(uid, title, summary, cleanUrl, unitUids));
+            }
+
+            _cachedModules = list;
+            _catalogLoadedAtUtc = DateTime.UtcNow;
+            return list;
+        }
+        finally
+        {
+            CatalogLock.Release();
+        }
+    }
+
+    private async Task<(string Title, string Url)?> FetchCatalogUnitAsync(string unitUid, CancellationToken ct)
+    {
+        try
+        {
+            var http = httpClientFactory.CreateClient("MicrosoftLearnCatalog");
+            var endpoint = $"https://learn.microsoft.com/api/catalog/?locale=en-us&type=units&uid={Uri.EscapeDataString(unitUid)}";
+            using var response = await http.GetAsync(endpoint, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("units", out var units) || units.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var unit in units.EnumerateArray())
+            {
+                var rawUrl = unit.TryGetProperty("url", out var urlProp) ? urlProp.GetString() ?? "" : "";
+                var title = unit.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? "" : "";
+                var cleanUrl = StripTrackingParams(rawUrl);
+
+                if (TryValidateLearnUrl(cleanUrl, out _))
+                {
+                    return (string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(cleanUrl) : title, cleanUrl);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not fetch catalog unit '{UnitUid}'.", unitUid);
+        }
+
+        return null;
+    }
+
+    private static void TryDetectExerciseFromMarkdown(
+        string markdown,
+        string? moduleUrl,
+        ref string? exerciseUrl,
+        ref string? exerciseTitle)
+    {
+        if (!string.IsNullOrWhiteSpace(exerciseUrl))
+        {
+            return;
+        }
+
+        foreach (Match match in MarkdownLinkRegex().Matches(markdown))
+        {
+            var title = match.Groups[1].Value.Trim();
+            var url = StripTrackingParams(match.Groups[2].Value.Trim());
+            if (TryValidateLearnUrl(url, out _) && IsExerciseLink(url, title))
+            {
+                exerciseUrl = url;
+                exerciseTitle = string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(url) : title;
+                return;
+            }
+        }
+
+        // Also detect relative exercise links on a fetched module page (e.g. [Exercise - ...](4-exercise-...))
+        if (!string.IsNullOrWhiteSpace(moduleUrl) && TryValidateLearnUrl(moduleUrl, out var baseUri))
+        {
+            foreach (Match match in RelativeMarkdownLinkRegex().Matches(markdown))
+            {
+                var title = match.Groups[1].Value.Trim();
+                var relPath = match.Groups[2].Value.Trim();
+                if (relPath.StartsWith("http", StringComparison.OrdinalIgnoreCase) || relPath.StartsWith('#'))
+                {
+                    continue;
+                }
+
+                if (IsExerciseLink(relPath, title))
+                {
+                    var normalizedBase = new Uri(baseUri.ToString().TrimEnd('/') + "/");
+                    if (Uri.TryCreate(normalizedBase, relPath, out var resolved) &&
+                        TryValidateLearnUrl(resolved.ToString(), out _))
+                    {
+                        exerciseUrl = StripTrackingParams(resolved.ToString());
+                        exerciseTitle = string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(exerciseUrl) : title;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool IsExerciseUnitUid(string uid)
+    {
+        var lower = uid.ToLowerInvariant();
+        return lower.Contains("exercise") ||
+               lower.Contains("-lab") ||
+               lower.Contains(".lab") ||
+               lower.Contains("challenge") ||
+               lower.Contains("hands-on") ||
+               lower.Contains("sandbox");
+    }
+
+    private static bool IsExerciseLink(string url, string? title)
+    {
+        var combined = $"{url} {title}".ToLowerInvariant();
+        return combined.Contains("exercise") ||
+               combined.Contains("/lab") ||
+               combined.Contains("-lab") ||
+               combined.Contains("challenge-project");
     }
 
     private static Dictionary<string, object?> ResolveSearchArgs(McpClientTool tool, string query)
@@ -265,88 +677,11 @@ public sealed partial class MicrosoftLearnMcpService(
         return string.Join("\n\n", parts);
     }
 
-    private async Task<MicrosoftLearnModuleContent?> FetchViaLearnCatalogAsync(
-        string moduleName,
-        string? certificationCode,
-        CancellationToken ct)
-    {
-        var http = httpClientFactory.CreateClient("MicrosoftLearnCatalog");
-        using var response = await http.GetAsync(
-            "https://learn.microsoft.com/api/catalog/?locale=en-us&type=modules",
-            ct);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
-
-        using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
-        if (!doc.RootElement.TryGetProperty("modules", out var modules) || modules.ValueKind != JsonValueKind.Array)
-        {
-            return null;
-        }
-
-        var keywords = Tokenize(moduleName + " " + certificationCode);
-        var bestMatches = new List<(int Score, string Title, string Summary, string Url, List<string> Products, List<string> Levels)>();
-
-        foreach (var item in modules.EnumerateArray())
-        {
-            var title = item.TryGetProperty("title", out var t) ? t.GetString() ?? "" : "";
-            var summary = item.TryGetProperty("summary", out var s) ? s.GetString() ?? "" : "";
-            var url = item.TryGetProperty("url", out var u) ? u.GetString() ?? "" : "";
-            var combined = $"{title} {summary}".ToLowerInvariant();
-
-            var score = keywords.Count(k => combined.Contains(k, StringComparison.Ordinal));
-            if (title.Contains(moduleName, StringComparison.OrdinalIgnoreCase))
-            {
-                score += 10;
-            }
-
-            if (score > 0 && !string.IsNullOrWhiteSpace(url))
-            {
-                var products = item.TryGetProperty("products", out var p) && p.ValueKind == JsonValueKind.Array
-                    ? p.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToList()
-                    : [];
-                var levels = item.TryGetProperty("levels", out var l) && l.ValueKind == JsonValueKind.Array
-                    ? l.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToList()
-                    : [];
-
-                bestMatches.Add((score, title, summary, url, products, levels));
-            }
-        }
-
-        var top = bestMatches.OrderByDescending(m => m.Score).Take(4).ToList();
-        if (top.Count == 0)
-        {
-            return null;
-        }
-
-        var sb = new StringBuilder();
-        var sources = new List<StudyModuleSourceDto>();
-        foreach (var match in top)
-        {
-            sources.Add(new StudyModuleSourceDto(match.Title, match.Url));
-            sb.AppendLine($"### {match.Title}");
-            sb.AppendLine($"URL: {match.Url}");
-            if (match.Levels.Count > 0) sb.AppendLine($"Level: {string.Join(", ", match.Levels)}");
-            if (match.Products.Count > 0) sb.AppendLine($"Products: {string.Join(", ", match.Products)}");
-            sb.AppendLine($"Summary: {match.Summary}");
-            sb.AppendLine();
-        }
-
-        return new MicrosoftLearnModuleContent(
-            ResolvedTitle: top[0].Title,
-            ContentText: Truncate(sb.ToString(), MaxContentCharacters),
-            Sources: sources,
-            RetrievedViaMcp: false);
-    }
-
     private static List<StudyModuleSourceDto> ExtractLearnSources(string raw)
     {
         var results = new List<StudyModuleSourceDto>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Try structured JSON parsing first (Microsoft Learn MCP often returns JSON arrays/objects)
         try
         {
             using var doc = JsonDocument.Parse(raw);
@@ -360,7 +695,7 @@ public sealed partial class MicrosoftLearnMcpService(
         foreach (Match match in MarkdownLinkRegex().Matches(raw))
         {
             var title = match.Groups[1].Value.Trim();
-            var url = match.Groups[2].Value.Trim();
+            var url = StripTrackingParams(match.Groups[2].Value.Trim());
             if (TryValidateLearnUrl(url, out _) && seen.Add(url))
             {
                 results.Add(new StudyModuleSourceDto(string.IsNullOrWhiteSpace(title) ? url : title, url));
@@ -369,7 +704,7 @@ public sealed partial class MicrosoftLearnMcpService(
 
         foreach (Match match in LearnUrlRegex().Matches(raw))
         {
-            var url = match.Value.TrimEnd('.', ',', ')', ']', '"', '\'');
+            var url = StripTrackingParams(match.Value.TrimEnd('.', ',', ')', ']', '"', '\''));
             if (TryValidateLearnUrl(url, out _) && seen.Add(url))
             {
                 results.Add(new StudyModuleSourceDto(HumanizeUrlTitle(url), url));
@@ -391,6 +726,28 @@ public sealed partial class MicrosoftLearnMcpService(
 
         validUri = null!;
         return false;
+    }
+
+    private static string StripTrackingParams(string url)
+    {
+        if (!Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri))
+        {
+            return url?.Trim() ?? string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(uri.Query))
+        {
+            return uri.ToString();
+        }
+
+        // Preserve ?terms= on search URLs, strip ?WT.mc_id=... tracking parameters from module/unit links
+        if (uri.Query.Contains("WT.mc_id=", StringComparison.OrdinalIgnoreCase))
+        {
+            var builder = new UriBuilder(uri) { Query = string.Empty };
+            return builder.Uri.ToString();
+        }
+
+        return uri.ToString();
     }
 
     private static void CollectJsonSources(JsonElement element, List<StudyModuleSourceDto> results, HashSet<string> seen)
@@ -424,7 +781,7 @@ public sealed partial class MicrosoftLearnMcpService(
                      prop.Name.Equals("link", StringComparison.OrdinalIgnoreCase)) &&
                     TryValidateLearnUrl(val, out _))
                 {
-                    url = val;
+                    url = StripTrackingParams(val);
                 }
                 else if (prop.Name.Equals("title", StringComparison.OrdinalIgnoreCase) ||
                          prop.Name.Equals("name", StringComparison.OrdinalIgnoreCase))
@@ -462,21 +819,41 @@ public sealed partial class MicrosoftLearnMcpService(
 
         var segment = uri.Segments.LastOrDefault(s => s != "/")?.Trim('/') ?? "Microsoft Learn Doc";
         var cleaned = segment.Replace('-', ' ').Replace('_', ' ');
-        return char.ToUpperInvariant(cleaned[0]) + cleaned[1..];
+        return cleaned.Length > 0 ? char.ToUpperInvariant(cleaned[0]) + cleaned[1..] : "Microsoft Learn Doc";
     }
+
+    private static string NormalizeForMatch(string text) =>
+        string.Join(' ', WordRegex().Matches(text.ToLowerInvariant()).Select(m => m.Value));
 
     private static List<string> Tokenize(string input) =>
         WordRegex().Matches(input.ToLowerInvariant())
             .Select(m => m.Value)
-            .Where(w => w.Length >= 3 && w is not ("the" or "and" or "for" or "with" or "azure"))
+            .Where(w => w.Length >= 3 && w is not ("the" or "and" or "for" or "with" or "azure" or "microsoft"))
             .Distinct()
             .ToList();
 
     private static string Truncate(string text, int maxChars) =>
         text.Length <= maxChars ? text : text[..maxChars] + "\n\n[Content truncated for prompt window]";
 
+    private sealed record CatalogModuleEntry(
+        string Uid,
+        string Title,
+        string Summary,
+        string CleanUrl,
+        List<string> UnitUids);
+
+    private sealed record CatalogResolvedLinks(
+        string Title,
+        string Summary,
+        string ModuleUrl,
+        string? ExerciseUrl,
+        string? ExerciseTitle);
+
     [GeneratedRegex(@"\[([^\]]+)\]\((https://learn\.microsoft\.com[^\s\)]+)\)", RegexOptions.IgnoreCase)]
     private static partial Regex MarkdownLinkRegex();
+
+    [GeneratedRegex(@"\[([^\]]+)\]\(([^\s\)]+)\)")]
+    private static partial Regex RelativeMarkdownLinkRegex();
 
     [GeneratedRegex(@"https://learn\.microsoft\.com/[^\s""'<>)\]]+", RegexOptions.IgnoreCase)]
     private static partial Regex LearnUrlRegex();

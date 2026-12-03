@@ -1,43 +1,171 @@
 @if (IsOpen)
 {
     <div class="modal-backdrop" @onclick="CloseIfNotBusy">
-        <div class="modal-dialog modal-lg" @onclick:stopPropagation="true">
+        <div class="modal-dialog modal-xl" @onclick:stopPropagation="true">
             <div class="modal-header">
                 <div>
                     <h2>Study a New Azure Module</h2>
-                    <p class="muted">We'll extract official content via Microsoft Learn MCP, synthesize a certification summary, and generate your initial practice quiz.</p>
+                    <p class="muted">Pick a module from the AI-103 8-week study plan below, or search/enter any custom Azure topic or Microsoft Learn URL.</p>
                 </div>
                 <button class="icon-close" @onclick="CloseIfNotBusy" disabled="@IsSubmitting">✕</button>
             </div>
 
-            <EditForm Model="Model" OnValidSubmit="SubmitAsync">
+            <EditForm Model="Model" OnValidSubmit="SubmitAsync" class="modal-form">
                 <DataAnnotationsValidator />
 
-                <div class="modal-body">
+                <div class="modal-body modal-body-scroll">
+                    <!-- Unified Search & Custom Module Input -->
                     <div class="form-group">
-                        <label for="moduleName">Microsoft Learn Module Name or Topic *</label>
-                        <InputText id="moduleName"
+                        <div class="label-row">
+                            <label for="moduleSearch">Search AI-103 Study Plan or Enter Custom Module *</label>
+                            <span class="plan-progress-pill">AI-103: @StudiedPlanCount / @StudyPlanCatalog.TotalModuleCount studied</span>
+                        </div>
+                        <div class="search-input-wrap">
+                            <input id="moduleSearch"
+                                   type="search"
                                    class="form-control"
-                                   @bind-Value="Model.ModuleName"
-                                   placeholder="e.g. Configure virtual networks, Manage Microsoft Entra ID identities, or a learn.microsoft.com URL"
+                                   value="@SearchText"
+                                   @oninput="OnSearchInput"
+                                   placeholder="Search by # (e.g. 53), keyword (RAG, MCP, Foundry, Vision), or type any custom Azure topic..."
                                    disabled="@IsSubmitting" />
+                        </div>
                         <ValidationMessage For="() => Model.ModuleName" />
                     </div>
 
-                    <div class="quick-picks">
-                        <span class="quick-picks-label">Popular Azure modules:</span>
-                        <div class="chip-row">
-                            @foreach (var sample in SampleModules)
+                    <!-- Week Filter Pills -->
+                    <div class="week-filter-bar">
+                        <button type="button"
+                                class="week-pill @(SelectedWeekKey == "ALL" ? "active" : "")"
+                                disabled="@IsSubmitting"
+                                @onclick='() => SelectedWeekKey = "ALL"'>
+                            All (@StudyPlanCatalog.TotalModuleCount)
+                        </button>
+                        @foreach (var group in StudyPlanCatalog.Ai103Groups)
+                        {
+                            var studiedInGroup = group.Items.Count(IsItemStudied);
+                            <button type="button"
+                                    class="week-pill @(SelectedWeekKey == group.Key ? "active" : "")"
+                                    disabled="@IsSubmitting"
+                                    @onclick="() => SelectedWeekKey = group.Key"
+                                    title="@group.Title">
+                                @group.ShortLabel
+                                @if (studiedInGroup > 0)
+                                {
+                                    <span class="week-done-count">@studiedInGroup/@group.Items.Count</span>
+                                }
+                            </button>
+                        }
+                    </div>
+
+                    <!-- Selectable AI-103 Study Plan Menu -->
+                    <div class="plan-menu" role="listbox" aria-label="AI-103 Study Plan Modules">
+                        @{
+                            var filteredGroups = GetFilteredGroups().ToList();
+                            var hasExactMatch = filteredGroups
+                                .SelectMany(g => g.Items)
+                                .Any(i => i.Title.Equals(SearchText.Trim(), StringComparison.OrdinalIgnoreCase));
+                        }
+
+                        @if (filteredGroups.Count == 0)
+                        {
+                            <div class="plan-no-match">
+                                <p class="muted">No AI-103 study plan modules match <strong>"@SearchText"</strong>.</p>
+                                @if (!string.IsNullOrWhiteSpace(SearchText))
+                                {
+                                    <button type="button"
+                                            class="btn btn-secondary btn-sm"
+                                            disabled="@IsSubmitting"
+                                            @onclick="UseCustomSearchTopic">
+                                        ✦ Use custom topic: "@SearchText.Trim()"
+                                    </button>
+                                }
+                            </div>
+                        }
+                        else
+                        {
+                            @foreach (var group in filteredGroups)
                             {
-                                <button type="button"
-                                        class="suggestion-chip"
-                                        disabled="@IsSubmitting"
-                                        @onclick="() => ApplySample(sample.Topic, sample.Cert)">
-                                    <span class="cert-mini">@sample.Cert</span> @sample.Topic
-                                </button>
+                                <div class="plan-group">
+                                    <div class="plan-group-header">
+                                        <div class="plan-group-title">@group.Title</div>
+                                        <div class="plan-group-sub">@group.Subtitle</div>
+                                        @if (!string.IsNullOrWhiteSpace(group.FocusNote))
+                                        {
+                                            <div class="plan-group-note">@group.FocusNote</div>
+                                        }
+                                    </div>
+
+                                    <div class="plan-items">
+                                        @foreach (var item in group.Items)
+                                        {
+                                            var isSelected = SelectedPlanNumber == item.Number &&
+                                                             string.Equals(Model.ModuleName, item.Title, StringComparison.OrdinalIgnoreCase);
+                                            var isStudied = IsItemStudied(item);
+
+                                            <button type="button"
+                                                    role="option"
+                                                    aria-selected="@isSelected"
+                                                    class="plan-item @(isSelected ? "selected" : "") @(isStudied ? "studied" : "")"
+                                                    disabled="@IsSubmitting"
+                                                    @onclick="() => SelectPlanItem(item)">
+                                                <span class="plan-num">#@item.Number</span>
+                                                <span class="plan-item-title">@item.Title</span>
+                                                <span class="plan-item-badges">
+                                                    @if (item.IsStretch)
+                                                    {
+                                                        <span class="plan-tag stretch">Stretch</span>
+                                                    }
+                                                    else if (item.IsOptional)
+                                                    {
+                                                        <span class="plan-tag optional">Optional</span>
+                                                    }
+                                                    else if (!string.IsNullOrWhiteSpace(item.SubGroup))
+                                                    {
+                                                        <span class="plan-tag neutral">@item.SubGroup</span>
+                                                    }
+
+                                                    @if (isStudied)
+                                                    {
+                                                        <span class="plan-tag done">✓ Studied</span>
+                                                    }
+                                                </span>
+                                            </button>
+                                        }
+                                    </div>
+                                </div>
+                            }
+
+                            @if (!string.IsNullOrWhiteSpace(SearchText) && !hasExactMatch)
+                            {
+                                <div class="plan-custom-footer">
+                                    <button type="button"
+                                            class="plan-item custom-option @(SelectedPlanNumber is null && Model.ModuleName == SearchText.Trim() ? "selected" : "")"
+                                            disabled="@IsSubmitting"
+                                            @onclick="UseCustomSearchTopic">
+                                        <span class="plan-num custom">✦</span>
+                                        <span class="plan-item-title">Use custom topic: <strong>@SearchText.Trim()</strong></span>
+                                        <span class="plan-tag neutral">Free option</span>
+                                    </button>
+                                </div>
+                            }
+                        }
+                    </div>
+
+                    @if (!string.IsNullOrWhiteSpace(Model.ModuleName))
+                    {
+                        <div class="selected-preview">
+                            <span class="selected-preview-label">Selected:</span>
+                            <strong>@Model.ModuleName</strong>
+                            @if (SelectedPlanNumber.HasValue)
+                            {
+                                <span class="cert-mini">AI-103 #@SelectedPlanNumber</span>
+                            }
+                            else
+                            {
+                                <span class="plan-tag neutral">Custom topic</span>
                             }
                         </div>
-                    </div>
+                    }
 
                     <div class="form-grid-3">
                         <div class="form-group">
@@ -45,7 +173,7 @@
                             <InputText id="certCode"
                                        class="form-control"
                                        @bind-Value="Model.CertificationCode"
-                                       placeholder="AZ-104, AZ-204, AZ-305..."
+                                       placeholder="AI-103, AZ-104, AZ-204..."
                                        disabled="@IsSubmitting" />
                         </div>
 
@@ -95,7 +223,7 @@
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-ghost" @onclick="CloseIfNotBusy" disabled="@IsSubmitting">Cancel</button>
-                    <button type="submit" class="btn btn-primary" disabled="@IsSubmitting">
+                    <button type="submit" class="btn btn-primary" disabled="@(IsSubmitting || string.IsNullOrWhiteSpace(Model.ModuleName))">
                         @(IsSubmitting ? "Generating Study Pack..." : "Fetch & Generate Summary + Quiz")
                     </button>
                 </div>
@@ -107,24 +235,23 @@
 @code {
     [Parameter] public bool IsOpen { get; set; }
     [Parameter] public List<FolderDto> Folders { get; set; } = [];
+    [Parameter] public List<StudyModuleSummaryDto> StudiedModules { get; set; } = [];
     [Parameter] public Guid? DefaultFolderId { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback<CreateStudyModuleRequest> OnSubmit { get; set; }
 
     private CreateStudyModuleRequest Model { get; set; } = new();
+    private string SearchText { get; set; } = string.Empty;
+    private string SelectedWeekKey { get; set; } = "ALL";
+    private int? SelectedPlanNumber { get; set; }
     private bool IsSubmitting { get; set; }
     private string? ErrorMessage { get; set; }
     private bool _wasOpen;
 
-    private static readonly (string Topic, string Cert)[] SampleModules =
-    [
-        ("Configure Microsoft Entra ID identities", "AZ-104"),
-        ("Configure Azure virtual networks", "AZ-104"),
-        ("Deploy Azure App Service web apps", "AZ-204"),
-        ("Design Azure storage solutions", "AZ-305"),
-        ("Describe Azure core architectural components", "AZ-900"),
-        ("Develop generative AI apps in Azure AI Foundry", "AI-102")
-    ];
+    private int StudiedPlanCount =>
+        StudyPlanCatalog.Ai103Groups
+            .SelectMany(g => g.Items)
+            .Count(IsItemStudied);
 
     protected override void OnParametersSet()
     {
@@ -135,17 +262,77 @@
                 FolderId = DefaultFolderId,
                 InitialQuestionCount = 5
             };
+            SearchText = string.Empty;
+            SelectedWeekKey = "ALL";
+            SelectedPlanNumber = null;
             ErrorMessage = null;
             IsSubmitting = false;
         }
         _wasOpen = IsOpen;
     }
 
-    private void ApplySample(string topic, string cert)
+    private void OnSearchInput(ChangeEventArgs e)
     {
-        Model.ModuleName = topic;
-        Model.CertificationCode = cert;
+        SearchText = e.Value?.ToString() ?? string.Empty;
+        SelectedPlanNumber = null;
+        // Free-form fallback: typing anything directly sets Model.ModuleName so the user can submit any custom topic
+        Model.ModuleName = SearchText.Trim();
     }
+
+    private void SelectPlanItem(StudyPlanItem item)
+    {
+        SelectedPlanNumber = item.Number;
+        SearchText = item.Title;
+        Model.ModuleName = item.Title;
+        Model.CertificationCode = item.CertificationCode;
+    }
+
+    private void UseCustomSearchTopic()
+    {
+        SelectedPlanNumber = null;
+        Model.ModuleName = SearchText.Trim();
+    }
+
+    private IEnumerable<StudyPlanGroup> GetFilteredGroups()
+    {
+        var query = SearchText.Trim();
+        var groups = SelectedWeekKey == "ALL"
+            ? StudyPlanCatalog.Ai103Groups
+            : StudyPlanCatalog.Ai103Groups.Where(g => g.Key == SelectedWeekKey);
+
+        foreach (var group in groups)
+        {
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                yield return group;
+                continue;
+            }
+
+            var groupMatches = group.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                               group.Subtitle.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+            var matchingItems = groupMatches
+                ? group.Items
+                : group.Items.Where(i =>
+                    i.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    i.Number.ToString().Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    $"#{i.Number}".Equals(query, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrWhiteSpace(i.SubGroup) && i.SubGroup.Contains(query, StringComparison.OrdinalIgnoreCase)) ||
+                    (i.IsStretch && "stretch".Contains(query, StringComparison.OrdinalIgnoreCase)) ||
+                    (i.IsOptional && "optional".Contains(query, StringComparison.OrdinalIgnoreCase)))
+                  .ToList();
+
+            if (matchingItems.Count > 0)
+            {
+                yield return group with { Items = matchingItems };
+            }
+        }
+    }
+
+    private bool IsItemStudied(StudyPlanItem item) =>
+        StudiedModules.Any(m =>
+            m.RequestedTopic.Equals(item.Title, StringComparison.OrdinalIgnoreCase) ||
+            m.Title.Contains(item.Title, StringComparison.OrdinalIgnoreCase));
 
     private async Task SubmitAsync()
     {

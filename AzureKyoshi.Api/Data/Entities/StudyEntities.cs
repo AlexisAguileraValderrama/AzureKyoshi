@@ -22,6 +22,9 @@ public sealed class StudyModule
     public string Title { get; set; } = string.Empty;
     public string RequestedTopic { get; set; } = string.Empty;
     public string? CertificationCode { get; set; }
+    public string? ModuleUrl { get; set; }
+    public string? ExerciseUrl { get; set; }
+    public string? ExerciseTitle { get; set; }
     public string SummaryMarkdown { get; set; } = string.Empty;
     public string SourceContent { get; set; } = string.Empty;
     public string SourcesJson { get; set; } = "[]";

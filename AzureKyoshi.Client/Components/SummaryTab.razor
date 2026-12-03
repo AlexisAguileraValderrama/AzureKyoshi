@@ -34,10 +34,39 @@
         </div>
     }
 
+    @if (!string.IsNullOrWhiteSpace(Module.ModuleUrl) || !string.IsNullOrWhiteSpace(Module.ExerciseUrl))
+    {
+        <div class="learn-links-grid">
+            @if (!string.IsNullOrWhiteSpace(Module.ModuleUrl))
+            {
+                <a class="learn-link-card module-link" href="@Module.ModuleUrl" target="_blank" rel="noopener noreferrer">
+                    <div class="learn-link-icon">📘</div>
+                    <div class="learn-link-body">
+                        <span class="learn-link-kicker">Microsoft Learn Module</span>
+                        <span class="learn-link-title">Open Official Module ↗</span>
+                        <span class="learn-link-url">@Module.ModuleUrl</span>
+                    </div>
+                </a>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(Module.ExerciseUrl))
+            {
+                <a class="learn-link-card exercise-link" href="@Module.ExerciseUrl" target="_blank" rel="noopener noreferrer">
+                    <div class="learn-link-icon">🧪</div>
+                    <div class="learn-link-body">
+                        <span class="learn-link-kicker">Hands-On Exercise</span>
+                        <span class="learn-link-title">@(string.IsNullOrWhiteSpace(Module.ExerciseTitle) ? "Open Module Exercise" : Module.ExerciseTitle) ↗</span>
+                        <span class="learn-link-url">@Module.ExerciseUrl</span>
+                    </div>
+                </a>
+            }
+        </div>
+    }
+
     @if (Module.Sources.Count > 0)
     {
         <div class="sources-strip">
-            <span class="sources-label">Official Sources:</span>
+            <span class="sources-label">Additional References:</span>
             <div class="sources-links">
                 @foreach (var src in Module.Sources)
                 {

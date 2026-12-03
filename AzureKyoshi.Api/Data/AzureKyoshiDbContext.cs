@@ -34,6 +34,9 @@ public sealed class AzureKyoshiDbContext(DbContextOptions<AzureKyoshiDbContext> 
             entity.Property(m => m.Title).HasMaxLength(250).IsRequired();
             entity.Property(m => m.RequestedTopic).HasMaxLength(250).IsRequired();
             entity.Property(m => m.CertificationCode).HasMaxLength(20);
+            entity.Property(m => m.ModuleUrl).HasMaxLength(500);
+            entity.Property(m => m.ExerciseUrl).HasMaxLength(500);
+            entity.Property(m => m.ExerciseTitle).HasMaxLength(250);
             entity.Property(m => m.SummaryMarkdown).IsRequired();
             entity.Property(m => m.SourceContent).IsRequired();
             entity.Property(m => m.SourcesJson).IsRequired();

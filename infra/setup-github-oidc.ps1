@@ -19,7 +19,10 @@ param(
     [ValidateSet("test", "prod")]
     [string]$EnvName = "test",
 
-    [string]$ResourceGroup = ""
+    [string]$ResourceGroup = "",
+
+    # Optional: override OIDC subject if your GitHub org/repo uses immutable @ID suffixes
+    [string]$SubjectOverride = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,10 +47,16 @@ $spObjectId = $sp.id
 
 # ------------------------------------------------------------------------------
 Write-Host "`n=== 2. Adding GitHub OIDC Federated Credential for environment '$EnvName' ===" -ForegroundColor Cyan
+$subject = if ([string]::IsNullOrWhiteSpace($SubjectOverride)) {
+    "repo:${GitHubOrg}/${GitHubRepo}:environment:${EnvName}"
+} else {
+    $SubjectOverride
+}
+
 $fedBody = @{
     name        = "github-$EnvName-env"
     issuer      = "https://token.actions.githubusercontent.com"
-    subject     = "repo:${GitHubOrg}/${GitHubRepo}:environment:${EnvName}"
+    subject     = $subject
     description = "Passwordless GitHub Actions OIDC deploy for $EnvName"
     audiences   = @("api://AzureADTokenExchange")
 } | ConvertTo-Json -Depth 4
