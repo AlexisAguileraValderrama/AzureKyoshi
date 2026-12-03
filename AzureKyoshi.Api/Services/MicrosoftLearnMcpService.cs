@@ -82,6 +82,7 @@ public sealed partial class MicrosoftLearnMcpService(
         // 2. Secondary fallback: Use resolved Microsoft Learn Catalog summary & unit metadata
         if (catalogLinks is not null)
         {
+            var catalogImages = await ExtractImagesFromUnitPagesAsync(catalogLinks.ContentUnitUrls, cancellationToken);
             var sb = new StringBuilder();
             sb.AppendLine($"## {catalogLinks.Title}");
             sb.AppendLine($"Module URL: {catalogLinks.ModuleUrl}");
@@ -100,7 +101,7 @@ public sealed partial class MicrosoftLearnMcpService(
 
             return new MicrosoftLearnModuleContent(
                 ResolvedTitle: catalogLinks.Title,
-                ContentText: Truncate(sb.ToString(), MaxContentCharacters),
+                ContentText: AppendVerifiedImagesSection(Truncate(sb.ToString(), MaxContentCharacters - 2500), catalogImages),
                 Sources: sources,
                 RetrievedViaMcp: false,
                 ModuleUrl: catalogLinks.ModuleUrl,
@@ -155,11 +156,29 @@ public sealed partial class MicrosoftLearnMcpService(
 
         var sources = new List<StudyModuleSourceDto>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var discoveredImages = new List<VerifiedModuleImage>();
+        var seenImageUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var contentBuilder = new StringBuilder();
         var resolvedTitle = catalogLinks?.Title ?? moduleName;
         var moduleUrl = catalogLinks?.ModuleUrl;
         var exerciseUrl = catalogLinks?.ExerciseUrl;
         var exerciseTitle = catalogLinks?.ExerciseTitle;
+
+        void AddImage(string alt, string url)
+        {
+            if (discoveredImages.Count >= 6) return;
+            var cleaned = StripTrackingParams(url);
+            if (IsValidDiagramImageUrl(cleaned, alt) && seenImageUrls.Add(cleaned))
+            {
+                var caption = string.IsNullOrWhiteSpace(alt) ? HumanizeUrlTitle(cleaned) : alt.Trim();
+                discoveredImages.Add(new VerifiedModuleImage(caption, cleaned));
+            }
+        }
+
+        // Start fetching official module unit pages in parallel to extract real architecture/concept diagrams
+        var unitImagesTask = catalogLinks is not null && catalogLinks.ContentUnitUrls.Count > 0
+            ? ExtractImagesFromUnitPagesAsync(catalogLinks.ContentUnitUrls, ct)
+            : Task.FromResult(new List<VerifiedModuleImage>());
 
         void AddSource(string title, string url)
         {
@@ -181,11 +200,17 @@ public sealed partial class MicrosoftLearnMcpService(
                 AddSource(extractedTitle, cleanDirect);
                 moduleUrl ??= cleanDirect;
                 TryDetectExerciseFromMarkdown(fetched, moduleUrl, ref exerciseUrl, ref exerciseTitle);
+                foreach (var img in ExtractImagesFromMarkdown(fetched, cleanDirect)) AddImage(img.Caption, img.Url);
+                foreach (var img in await unitImagesTask) AddImage(img.Caption, img.Url);
+                if (discoveredImages.Count == 0)
+                {
+                    foreach (var img in await ExtractImagesFromUnitPagesAsync([cleanDirect], ct)) AddImage(img.Caption, img.Url);
+                }
 
                 contentBuilder.AppendLine(fetched);
                 return new MicrosoftLearnModuleContent(
                     ResolvedTitle: extractedTitle,
-                    ContentText: Truncate(contentBuilder.ToString(), MaxContentCharacters),
+                    ContentText: AppendVerifiedImagesSection(Truncate(contentBuilder.ToString(), MaxContentCharacters - 2500), discoveredImages),
                     Sources: sources,
                     RetrievedViaMcp: true,
                     ModuleUrl: moduleUrl,
@@ -318,6 +343,7 @@ public sealed partial class MicrosoftLearnMcpService(
                             contentBuilder.AppendLine(pageText);
                             contentBuilder.AppendLine();
                             TryDetectExerciseFromMarkdown(pageText, moduleUrl, ref exerciseUrl, ref exerciseTitle);
+                            foreach (var img in ExtractImagesFromMarkdown(pageText, source.Url)) AddImage(img.Caption, img.Url);
                         }
                     }
                     catch (Exception ex)
@@ -340,9 +366,30 @@ public sealed partial class MicrosoftLearnMcpService(
             moduleUrl ??= fallbackSearch;
         }
 
+        // Merge images extracted from official module unit pages (prioritize unit diagrams first)
+        var unitImages = await unitImagesTask;
+        if (unitImages.Count > 0)
+        {
+            var combined = new List<VerifiedModuleImage>();
+            var combinedSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var img in unitImages.Concat(discoveredImages))
+            {
+                if (combined.Count >= 6) break;
+                if (combinedSeen.Add(img.Url)) combined.Add(img);
+            }
+            discoveredImages = combined;
+        }
+        else if (discoveredImages.Count == 0 && sources.Count > 0)
+        {
+            // Fallback: scan top fetched official doc HTML pages if no catalog units were found
+            var docUrls = sources.Select(s => s.Url).Take(2).ToList();
+            foreach (var img in await ExtractImagesFromUnitPagesAsync(docUrls, ct)) AddImage(img.Caption, img.Url);
+        }
+
+        var finalBody = Truncate(contentBuilder.ToString(), MaxContentCharacters - 2500);
         return new MicrosoftLearnModuleContent(
             ResolvedTitle: resolvedTitle,
-            ContentText: Truncate(contentBuilder.ToString(), MaxContentCharacters),
+            ContentText: AppendVerifiedImagesSection(finalBody, discoveredImages),
             Sources: sources,
             RetrievedViaMcp: true,
             ModuleUrl: moduleUrl is null ? null : StripTrackingParams(moduleUrl),
@@ -411,20 +458,24 @@ public sealed partial class MicrosoftLearnMcpService(
 
         string? exerciseUrl = null;
         string? exerciseTitle = null;
+        var contentUnitUrls = new List<string>();
 
-        // Inspect module units for an exercise / lab / challenge unit
-        var exerciseUnitUid = bestMatch.UnitUids.FirstOrDefault(IsExerciseUnitUid);
-        if (!string.IsNullOrWhiteSpace(exerciseUnitUid))
+        // Fetch the official module landing page HTML to extract the real live unit URLs & titles
+        // (Microsoft Learn Catalog API unit objects omit `url`, whereas the module page lists every live unit link!)
+        var discoveredUnits = await FetchUnitLinksFromModulePageAsync(bestMatch.CleanUrl, ct);
+
+        var exerciseUnit = discoveredUnits.FirstOrDefault(u => IsExerciseLink(u.Url, u.Title));
+        if (!string.IsNullOrWhiteSpace(exerciseUnit.Url))
         {
-            var unitInfo = await FetchCatalogUnitAsync(exerciseUnitUid, ct);
-            if (unitInfo is not null)
+            exerciseUrl = exerciseUnit.Url;
+            exerciseTitle = exerciseUnit.Title;
+        }
+        else
+        {
+            // Secondary fallback from catalog unit UID if module page HTML wasn't reachable
+            var exerciseUnitUid = bestMatch.UnitUids.FirstOrDefault(IsExerciseUnitUid);
+            if (!string.IsNullOrWhiteSpace(exerciseUnitUid))
             {
-                exerciseUrl = unitInfo.Value.Url;
-                exerciseTitle = unitInfo.Value.Title;
-            }
-            else
-            {
-                // Fallback URL construction from unit UID tail segment (e.g. "...4-exercise-...")
                 var slug = exerciseUnitUid.Split('.').LastOrDefault();
                 if (!string.IsNullOrWhiteSpace(slug))
                 {
@@ -434,12 +485,19 @@ public sealed partial class MicrosoftLearnMcpService(
             }
         }
 
+        contentUnitUrls = discoveredUnits
+            .Where(u => !IsNonDiagramUnitUid(u.Url) && !IsExerciseLink(u.Url, u.Title))
+            .Select(u => u.Url)
+            .Take(4)
+            .ToList();
+
         return new CatalogResolvedLinks(
             Title: bestMatch.Title,
             Summary: bestMatch.Summary,
             ModuleUrl: bestMatch.CleanUrl,
             ExerciseUrl: exerciseUrl,
-            ExerciseTitle: exerciseTitle);
+            ExerciseTitle: exerciseTitle,
+            ContentUnitUrls: contentUnitUrls);
     }
 
     private async Task<List<CatalogModuleEntry>> GetOrLoadCatalogModulesAsync(CancellationToken ct)
@@ -520,42 +578,250 @@ public sealed partial class MicrosoftLearnMcpService(
         }
     }
 
-    private async Task<(string Title, string Url)?> FetchCatalogUnitAsync(string unitUid, CancellationToken ct)
+    private async Task<List<(string Title, string Url)>> FetchUnitLinksFromModulePageAsync(
+        string moduleUrl,
+        CancellationToken ct)
     {
+        var results = new List<(string Title, string Url)>();
+        if (!TryValidateLearnUrl(moduleUrl, out var moduleUri))
+        {
+            return results;
+        }
+
         try
         {
             var http = httpClientFactory.CreateClient("MicrosoftLearnCatalog");
-            var endpoint = $"https://learn.microsoft.com/api/catalog/?locale=en-us&type=units&uid={Uri.EscapeDataString(unitUid)}";
-            using var response = await http.GetAsync(endpoint, ct);
-            if (!response.IsSuccessStatusCode)
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+            using var resp = await http.GetAsync(moduleUri, timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
             {
-                return null;
+                return results;
             }
 
-            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
-            if (!doc.RootElement.TryGetProperty("units", out var units) || units.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
+            var html = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+            var normalizedBase = new Uri(moduleUri.ToString().TrimEnd('/') + "/");
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var unit in units.EnumerateArray())
+            foreach (Match match in UnitAnchorRegex().Matches(html))
             {
-                var rawUrl = unit.TryGetProperty("url", out var urlProp) ? urlProp.GetString() ?? "" : "";
-                var title = unit.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? "" : "";
-                var cleanUrl = StripTrackingParams(rawUrl);
-
-                if (TryValidateLearnUrl(cleanUrl, out _))
+                var attrs = match.Groups[1].Value;
+                if (!attrs.Contains("unit-title", StringComparison.OrdinalIgnoreCase))
                 {
-                    return (string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(cleanUrl) : title, cleanUrl);
+                    continue;
+                }
+
+                var href = ExtractHtmlAttribute(attrs, "href");
+                if (string.IsNullOrWhiteSpace(href))
+                {
+                    continue;
+                }
+
+                if (Uri.TryCreate(normalizedBase, href.Trim(), out var resolved))
+                {
+                    var cleanUrl = StripTrackingParams(resolved.ToString());
+                    if (TryValidateLearnUrl(cleanUrl, out _) && seen.Add(cleanUrl))
+                    {
+                        var innerText = HtmlStripRegex().Replace(match.Groups[2].Value, " ");
+                        var title = System.Net.WebUtility.HtmlDecode(innerText).Trim();
+                        title = Regex.Replace(title, @"\s+", " ");
+                        results.Add((string.IsNullOrWhiteSpace(title) ? HumanizeUrlTitle(cleanUrl) : title, cleanUrl));
+                    }
                 }
             }
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Could not fetch catalog unit '{UnitUid}'.", unitUid);
+            logger.LogDebug(ex, "Could not parse unit links from module page {Url}.", moduleUrl);
         }
 
-        return null;
+        return results;
+    }
+
+    private async Task<List<VerifiedModuleImage>> ExtractImagesFromUnitPagesAsync(
+        IReadOnlyList<string> pageUrls,
+        CancellationToken ct)
+    {
+        if (pageUrls.Count == 0)
+        {
+            return [];
+        }
+
+        var http = httpClientFactory.CreateClient("MicrosoftLearnCatalog");
+        var tasks = pageUrls.Take(4).Select(async pageUrl =>
+        {
+            var found = new List<VerifiedModuleImage>();
+            if (!TryValidateLearnUrl(pageUrl, out var pageUri))
+            {
+                return found;
+            }
+
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(6));
+
+                using var resp = await http.GetAsync(pageUri, timeoutCts.Token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return found;
+                }
+
+                var html = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+                var mainMatch = MainTagRegex().Match(html);
+                var scopeHtml = mainMatch.Success ? mainMatch.Value : html;
+
+                foreach (Match imgMatch in HtmlImgTagRegex().Matches(scopeHtml))
+                {
+                    var tag = imgMatch.Value;
+                    var src = ExtractHtmlAttribute(tag, "src") ?? ExtractHtmlAttribute(tag, "data-src");
+                    var alt = System.Net.WebUtility.HtmlDecode(ExtractHtmlAttribute(tag, "alt") ?? string.Empty).Trim();
+
+                    if (string.IsNullOrWhiteSpace(src) || src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (!Uri.TryCreate(pageUri, src.Trim(), out var resolved))
+                    {
+                        continue;
+                    }
+
+                    var cleanUrl = StripTrackingParams(resolved.ToString());
+                    if (IsValidDiagramImageUrl(cleanUrl, alt))
+                    {
+                        found.Add(new VerifiedModuleImage(string.IsNullOrWhiteSpace(alt) ? HumanizeUrlTitle(cleanUrl) : alt, cleanUrl));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Could not scan images from unit page {Url}.", pageUrl);
+            }
+
+            return found;
+        });
+
+        var allBatches = await Task.WhenAll(tasks);
+        var deduped = new List<VerifiedModuleImage>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var img in allBatches.SelectMany(b => b))
+        {
+            if (deduped.Count >= 6) break;
+            if (seen.Add(img.Url))
+            {
+                deduped.Add(img);
+            }
+        }
+
+        return deduped;
+    }
+
+    private static List<VerifiedModuleImage> ExtractImagesFromMarkdown(string markdown, string baseUrl)
+    {
+        var results = new List<VerifiedModuleImage>();
+        if (!TryValidateLearnUrl(baseUrl, out var baseUri))
+        {
+            return results;
+        }
+
+        foreach (Match match in MarkdownImageRegex().Matches(markdown))
+        {
+            var alt = match.Groups[1].Value.Trim();
+            var rawSrc = match.Groups[2].Value.Trim();
+            if (Uri.TryCreate(baseUri, rawSrc, out var resolved))
+            {
+                var cleanUrl = StripTrackingParams(resolved.ToString());
+                if (IsValidDiagramImageUrl(cleanUrl, alt))
+                {
+                    results.Add(new VerifiedModuleImage(string.IsNullOrWhiteSpace(alt) ? HumanizeUrlTitle(cleanUrl) : alt, cleanUrl));
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static string AppendVerifiedImagesSection(string content, List<VerifiedModuleImage> images)
+    {
+        if (images.Count == 0)
+        {
+            return content;
+        }
+
+        var sb = new StringBuilder(content);
+        sb.AppendLine();
+        sb.AppendLine();
+        sb.AppendLine("=== VERIFIED OFFICIAL MODULE IMAGES ===");
+        foreach (var img in images)
+        {
+            sb.AppendLine($"- Caption: {img.Caption} | URL: {img.Url}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsNonDiagramUnitUid(string uid)
+    {
+        var lower = uid.ToLowerInvariant();
+        return lower.Contains("knowledge-check") ||
+               lower.Contains("check-your-knowledge") ||
+               lower.Contains("summary") ||
+               lower.Contains("introduction") ||
+               lower.EndsWith(".intro");
+    }
+
+    private static bool IsValidDiagramImageUrl(string url, string? alt)
+    {
+        if (!TryValidateLearnUrl(url, out var uri))
+        {
+            return false;
+        }
+
+        var path = uri.AbsolutePath.ToLowerInvariant();
+        var hasImageExt = path.EndsWith(".png") || path.EndsWith(".jpg") || path.EndsWith(".jpeg") ||
+                          path.EndsWith(".webp") || path.EndsWith(".svg");
+        if (!hasImageExt)
+        {
+            return false;
+        }
+
+        // Exclude Learn platform UI chrome, badges, achievements, avatars, and icons
+        string[] blockedFragments =
+        [
+            "/achievements/", "/badges/", "/icons/", "/favicon", "logo", "avatar",
+            "trophy", "medal", "brand", "microsoft-logo", "social", "profile",
+            "thumbnail", "chevron", "arrow", "spinner", "check-mark", "button"
+        ];
+
+        if (blockedFragments.Any(f => path.Contains(f, StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        // Prefer real media/diagram paths (Microsoft Learn stores module diagrams in /media/ folders)
+        if (!path.Contains("/media/", StringComparison.Ordinal) &&
+            !path.Contains("/images/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Skip tiny decorative icons with empty or 1-word generic alt if SVG
+        if (path.EndsWith(".svg") && string.IsNullOrWhiteSpace(alt))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string? ExtractHtmlAttribute(string tag, string attributeName)
+    {
+        var match = Regex.Match(tag, $@"\b{attributeName}\s*=\s*(?:""([^""]*)""|'([^']*)')", RegexOptions.IgnoreCase);
+        if (!match.Success) return null;
+        return match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
     }
 
     private static void TryDetectExerciseFromMarkdown(
@@ -847,7 +1113,25 @@ public sealed partial class MicrosoftLearnMcpService(
         string Summary,
         string ModuleUrl,
         string? ExerciseUrl,
-        string? ExerciseTitle);
+        string? ExerciseTitle,
+        List<string> ContentUnitUrls);
+
+    private sealed record VerifiedModuleImage(string Caption, string Url);
+
+    [GeneratedRegex(@"!\[([^\]]*)\]\(([^\s\)]+)\)")]
+    private static partial Regex MarkdownImageRegex();
+
+    [GeneratedRegex(@"<main\b[^>]*>[\s\S]*?</main>", RegexOptions.IgnoreCase)]
+    private static partial Regex MainTagRegex();
+
+    [GeneratedRegex(@"<img\b[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HtmlImgTagRegex();
+
+    [GeneratedRegex(@"<a\b([^>]*)>([\s\S]*?)</a>", RegexOptions.IgnoreCase)]
+    private static partial Regex UnitAnchorRegex();
+
+    [GeneratedRegex(@"<[^>]+>")]
+    private static partial Regex HtmlStripRegex();
 
     [GeneratedRegex(@"\[([^\]]+)\]\((https://learn\.microsoft\.com[^\s\)]+)\)", RegexOptions.IgnoreCase)]
     private static partial Regex MarkdownLinkRegex();

@@ -1196,6 +1196,18 @@ html, body {
     line-height: 1.6;
 }
 
+.markdown-body img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 18px auto;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: #FFFFFF;
+    box-shadow: var(--shadow-sm);
+}
+
 /* Quizzes Tab */
 .quizzes-layout {
     display: flex;

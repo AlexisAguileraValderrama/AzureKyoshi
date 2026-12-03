@@ -103,20 +103,20 @@ public sealed class AzureFoundryStudyService(
                 : $"Microsoft Azure Certification ({certificationCode})";
 
             var systemPrompt = """
-                You are Azure Kyoshi, an expert Microsoft Certified Trainer helping engineers prepare for Azure certification exams.
-                Produce a crisp, structured, exam-focused Markdown study guide grounded strictly in the provided Microsoft Learn documentation.
-                Use clear sections:
-                ## Overview
-                ## Core Concepts & Architecture
-                ## Key Configuration & Operational Details
-                ## Exam Tips & Common Pitfalls
-                ## Quick Revision Checklist
-                Include concise bullet points, comparison tables where helpful, and Azure CLI/Portal concepts mentioned in the source.
+                You are Azure Kyoshi, an expert technical writer summarizing Microsoft Learn Azure modules.
+                Produce a clear, structured, content-focused Markdown summary grounded strictly in the provided Microsoft Learn documentation.
+
+                RULES:
+                1. Focus exclusively on summarizing the actual technical content, concepts, architecture, components, workflows, APIs/SDKs, Azure Portal/CLI steps, and key comparisons from the module.
+                2. Organize the summary cleanly using descriptive Markdown headings that match the module's actual topics/units (e.g., Core Concepts, Architecture & Components, Configuration & Implementation Details).
+                3. Do NOT include an "Overview" section, "Exam Tips & Common Pitfalls" section, or "Quick Revision Checklist" section—start directly with the substantive module content.
+                4. Use concise bullet points, comparison tables, and code/CLI snippets from the source whenever helpful. Avoid filler or generic study advice.
+                5. OFFICIAL DIAGRAMS: If a "=== VERIFIED OFFICIAL MODULE IMAGES ===" section is present in the source content, embed up to 3 of the most helpful architecture or concept diagrams inline in the relevant sections using standard Markdown `![caption](exact_url)`. Copy the URL character-for-character from the verified list—NEVER invent, guess, or modify an image URL. If no verified images are listed, do not include any Markdown images.
                 """;
 
             var userPrompt = new StringBuilder();
-            userPrompt.AppendLine($"Create a comprehensive study summary for the Azure module: \"{moduleTitle}\".");
-            userPrompt.AppendLine($"Target certification context: {certLine}.");
+            userPrompt.AppendLine($"Summarize the technical content of the Microsoft Learn module: \"{moduleTitle}\".");
+            userPrompt.AppendLine($"Certification context: {certLine}.");
             if (!string.IsNullOrWhiteSpace(customFocus))
             {
                 userPrompt.AppendLine($"Additional learner focus instructions: {customFocus}");
@@ -135,7 +135,9 @@ public sealed class AzureFoundryStudyService(
             var markdown = response.Text?.Trim();
             if (!string.IsNullOrWhiteSpace(markdown))
             {
-                return new SummaryGenerationResult(markdown, GeneratedWithFoundryAi: true);
+                return new SummaryGenerationResult(
+                    StripUnverifiedImages(markdown, learnContent),
+                    GeneratedWithFoundryAi: true);
             }
         }
         catch (Exception ex)
@@ -485,19 +487,15 @@ public sealed class AzureFoundryStudyService(
         string? customFocus)
     {
         var extractedHeadings = ExtractKeyLines(learnContent, isHeading: true).Take(6).ToList();
-        var extractedPoints = ExtractKeyLines(learnContent, isHeading: false).Take(6).ToList();
-        var certLabel = string.IsNullOrWhiteSpace(certificationCode) ? "Microsoft Azure" : certificationCode;
+        var extractedPoints = ExtractKeyLines(learnContent, isHeading: false).Take(8).ToList();
 
         var sb = new StringBuilder();
-        sb.AppendLine($"## Overview");
-        sb.AppendLine($"This study guide synthesizes **{moduleTitle}** for **{certLabel}** certification preparation using content retrieved from Microsoft Learn.");
         if (!string.IsNullOrWhiteSpace(customFocus))
         {
-            sb.AppendLine();
             sb.AppendLine($"> **Study Focus:** {customFocus}");
+            sb.AppendLine();
         }
 
-        sb.AppendLine();
         sb.AppendLine("## Core Concepts & Architecture");
         if (extractedHeadings.Count > 0)
         {
@@ -508,13 +506,13 @@ public sealed class AzureFoundryStudyService(
         }
         else
         {
-            sb.AppendLine($"- **Service Architecture**: Understand how **{moduleTitle}** integrates with Azure Resource Manager (ARM), identity governance, and networking boundaries.");
-            sb.AppendLine($"- **Security & Access Control**: Apply Microsoft Entra ID RBAC least-privilege principles and managed identities wherever applicable.");
-            sb.AppendLine($"- **Resilience & Scaling**: Evaluate SLA tiers, redundancy options, and cost trade-offs for production workloads.");
+            sb.AppendLine($"- **Service Architecture**: How **{moduleTitle}** integrates with Azure Resource Manager (ARM), identity governance, and networking boundaries.");
+            sb.AppendLine($"- **Security & Access Control**: Applying Microsoft Entra ID RBAC least-privilege roles and managed identities.");
+            sb.AppendLine($"- **Configuration & Scaling**: Core configuration properties, redundancy options, and service tier capabilities.");
         }
 
         sb.AppendLine();
-        sb.AppendLine("## Key Highlights from Microsoft Learn");
+        sb.AppendLine("## Key Content Highlights from Microsoft Learn");
         if (extractedPoints.Count > 0)
         {
             foreach (var p in extractedPoints)
@@ -524,27 +522,66 @@ public sealed class AzureFoundryStudyService(
         }
         else
         {
-            sb.AppendLine($"- Review official portal workflows, Azure CLI commands (`az`), and Bicep/ARM deployment properties for **{moduleTitle}**.");
-            sb.AppendLine("- Pay close attention to SKU/tier feature boundaries—Azure certification questions frequently test which tier unlocks specific capabilities.");
+            sb.AppendLine($"- Review official portal workflows, Azure CLI commands (`az`), and SDK/REST implementation details for **{moduleTitle}**.");
+            sb.AppendLine("- Compare SKU/tier capabilities and service configuration options documented in the module.");
+        }
+
+        var verifiedImages = ExtractVerifiedImagesFromSource(learnContent).Take(2).ToList();
+        if (verifiedImages.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Official Diagrams");
+            foreach (var img in verifiedImages)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"![{img.Caption}]({img.Url})");
+            }
         }
 
         sb.AppendLine();
-        sb.AppendLine("## Exam Tips & Common Pitfalls");
-        sb.AppendLine($"- **Least Privilege First**: When an exam scenario asks for the *most secure* or *least administrative effort* configuration in **{moduleTitle}**, prefer built-in RBAC roles and Managed Identities over shared keys.");
-        sb.AppendLine("- **Scope Hierarchy**: Remember Azure governance inheritance: Management Group → Subscription → Resource Group → Resource.");
-        sb.AppendLine("- **Monitoring & Diagnostics**: Distinguish between Activity Logs (control plane) and Resource Logs / Metrics (data plane).");
-
-        sb.AppendLine();
-        sb.AppendLine("## Quick Revision Checklist");
-        sb.AppendLine($"- [ ] Explain the primary use cases and architecture of **{moduleTitle}**");
-        sb.AppendLine("- [ ] Compare pricing/SKU tiers and regional availability constraints");
-        sb.AppendLine("- [ ] Configure access control, diagnostics, and high availability");
-        sb.AppendLine("- [ ] Complete the practice quizzes in the **Quizzes** tab (aim for 80%+)");
-        sb.AppendLine();
         sb.AppendLine("---");
-        sb.AppendLine("*Running in **Local Demo AI Mode** because `AzureFoundry:Endpoint` is not configured yet. Add your Azure AI Foundry endpoint and deployment name in `AzureKyoshi.Api/appsettings.Development.json` to switch to live LLM synthesis.*");
+        sb.AppendLine("*Running in **Local Demo AI Mode** because `AzureFoundry:Endpoint` is not configured yet. Add your Azure AI Foundry endpoint and deployment name in `AzureKyoshi.Api/local.settings.json` to switch to live LLM summarization.*");
 
         return sb.ToString();
+    }
+
+    private static string StripUnverifiedImages(string markdown, string learnContent)
+    {
+        var allowedUrls = ExtractVerifiedImagesFromSource(learnContent)
+            .Select(i => i.Url)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return Regex.Replace(
+            markdown,
+            @"!\[[^\]]*\]\(([^)\s]+)\)",
+            match =>
+            {
+                var url = match.Groups[1].Value.Trim();
+                return allowedUrls.Contains(url) ? match.Value : string.Empty;
+            });
+    }
+
+    private static List<(string Caption, string Url)> ExtractVerifiedImagesFromSource(string learnContent)
+    {
+        var results = new List<(string Caption, string Url)>();
+        var marker = "=== VERIFIED OFFICIAL MODULE IMAGES ===";
+        var idx = learnContent.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            return results;
+        }
+
+        var section = learnContent[(idx + marker.Length)..];
+        foreach (var line in section.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var match = Regex.Match(line, @"Caption:\s*(.+?)\s*\|\s*URL:\s*(https://learn\.microsoft\.com/\S+)", RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                results.Add((match.Groups[1].Value.Trim(), match.Groups[2].Value.Trim()));
+            }
+        }
+
+        return results;
     }
 
     private static List<GeneratedQuestionModel> BuildDemoQuizQuestions(
