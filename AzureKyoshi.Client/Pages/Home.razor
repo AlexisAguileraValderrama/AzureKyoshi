@@ -358,8 +358,32 @@
         }
     }
 
-    private async Task CreateModuleAsync(CreateStudyModuleRequest request)
+    private async Task CreateModuleAsync(NewModuleSubmission submission)
     {
+        var request = submission.Request;
+
+        if (request.FolderId is null && !string.IsNullOrWhiteSpace(submission.AutoCreateFolderName))
+        {
+            var existing = Folders.FirstOrDefault(f =>
+                f.Name.Equals(submission.AutoCreateFolderName, StringComparison.OrdinalIgnoreCase));
+
+            if (existing is not null)
+            {
+                request.FolderId = existing.Id;
+            }
+            else
+            {
+                var createdFolder = await Api.CreateFolderAsync(new CreateFolderRequest
+                {
+                    Name = submission.AutoCreateFolderName,
+                    CertificationCode = request.CertificationCode ?? "AI-103",
+                    ColorHex = submission.AutoCreateFolderColorHex ?? "#0078D4"
+                });
+                Folders.Add(createdFolder);
+                request.FolderId = createdFolder.Id;
+            }
+        }
+
         var created = await Api.CreateModuleAsync(request);
         ActiveModule = created;
         CurrentTab = StudyTab.Summary;

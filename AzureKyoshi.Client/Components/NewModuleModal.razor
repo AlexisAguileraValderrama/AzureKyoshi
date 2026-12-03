@@ -107,7 +107,7 @@
                                                     aria-selected="@isSelected"
                                                     class="plan-item @(isSelected ? "selected" : "") @(isStudied ? "studied" : "")"
                                                     disabled="@IsSubmitting"
-                                                    @onclick="() => SelectPlanItem(item)">
+                                                    @onclick="() => SelectPlanItem(group, item)">
                                                 <span class="plan-num">#@item.Number</span>
                                                 <span class="plan-item-title">@item.Title</span>
                                                 <span class="plan-item-badges">
@@ -179,16 +179,21 @@
 
                         <div class="form-group">
                             <label for="folderSelect">Save to Folder</label>
-                            <InputSelect id="folderSelect"
-                                         class="form-control"
-                                         @bind-Value="Model.FolderId"
-                                         disabled="@IsSubmitting">
+                            <select id="folderSelect"
+                                    class="form-control"
+                                    value="@FolderSelectValue"
+                                    @onchange="OnFolderSelectChanged"
+                                    disabled="@IsSubmitting">
+                                @if (SelectedPlanGroup is not null && FindExistingWeekFolder(SelectedPlanGroup) is null)
+                                {
+                                    <option value="__AUTO__">✨ Auto-create: @SelectedPlanGroup.Title</option>
+                                }
                                 <option value="">Uncategorized</option>
                                 @foreach (var folder in Folders)
                                 {
                                     <option value="@folder.Id">@folder.Name</option>
                                 }
-                            </InputSelect>
+                            </select>
                         </div>
 
                         <div class="form-group">
@@ -238,15 +243,22 @@
     [Parameter] public List<StudyModuleSummaryDto> StudiedModules { get; set; } = [];
     [Parameter] public Guid? DefaultFolderId { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
-    [Parameter] public EventCallback<CreateStudyModuleRequest> OnSubmit { get; set; }
+    [Parameter] public EventCallback<NewModuleSubmission> OnSubmit { get; set; }
 
     private CreateStudyModuleRequest Model { get; set; } = new();
     private string SearchText { get; set; } = string.Empty;
     private string SelectedWeekKey { get; set; } = "ALL";
     private int? SelectedPlanNumber { get; set; }
+    private StudyPlanGroup? SelectedPlanGroup { get; set; }
+    private bool UseAutoCreateWeekFolder { get; set; }
     private bool IsSubmitting { get; set; }
     private string? ErrorMessage { get; set; }
     private bool _wasOpen;
+
+    private string FolderSelectValue =>
+        UseAutoCreateWeekFolder && SelectedPlanGroup is not null && FindExistingWeekFolder(SelectedPlanGroup) is null
+            ? "__AUTO__"
+            : Model.FolderId?.ToString() ?? string.Empty;
 
     private int StudiedPlanCount =>
         StudyPlanCatalog.Ai103Groups
@@ -265,6 +277,8 @@
             SearchText = string.Empty;
             SelectedWeekKey = "ALL";
             SelectedPlanNumber = null;
+            SelectedPlanGroup = null;
+            UseAutoCreateWeekFolder = false;
             ErrorMessage = null;
             IsSubmitting = false;
         }
@@ -275,23 +289,66 @@
     {
         SearchText = e.Value?.ToString() ?? string.Empty;
         SelectedPlanNumber = null;
+        SelectedPlanGroup = null;
+        UseAutoCreateWeekFolder = false;
         // Free-form fallback: typing anything directly sets Model.ModuleName so the user can submit any custom topic
         Model.ModuleName = SearchText.Trim();
     }
 
-    private void SelectPlanItem(StudyPlanItem item)
+    private void SelectPlanItem(StudyPlanGroup group, StudyPlanItem item)
     {
         SelectedPlanNumber = item.Number;
+        SelectedPlanGroup = group;
         SearchText = item.Title;
         Model.ModuleName = item.Title;
         Model.CertificationCode = item.CertificationCode;
+
+        // Automatically assign to existing week folder, or schedule auto-creation if it does not exist yet
+        var existingFolder = FindExistingWeekFolder(group);
+        if (existingFolder is not null)
+        {
+            Model.FolderId = existingFolder.Id;
+            UseAutoCreateWeekFolder = false;
+        }
+        else
+        {
+            Model.FolderId = null;
+            UseAutoCreateWeekFolder = true;
+        }
     }
 
     private void UseCustomSearchTopic()
     {
         SelectedPlanNumber = null;
+        SelectedPlanGroup = null;
+        UseAutoCreateWeekFolder = false;
         Model.ModuleName = SearchText.Trim();
     }
+
+    private void OnFolderSelectChanged(ChangeEventArgs e)
+    {
+        var raw = e.Value?.ToString();
+        if (raw == "__AUTO__")
+        {
+            Model.FolderId = null;
+            UseAutoCreateWeekFolder = true;
+        }
+        else if (Guid.TryParse(raw, out var folderId))
+        {
+            Model.FolderId = folderId;
+            UseAutoCreateWeekFolder = false;
+        }
+        else
+        {
+            Model.FolderId = null;
+            UseAutoCreateWeekFolder = false;
+        }
+    }
+
+    private FolderDto? FindExistingWeekFolder(StudyPlanGroup group) =>
+        Folders.FirstOrDefault(f =>
+            f.Name.Equals(group.Title, StringComparison.OrdinalIgnoreCase) ||
+            f.Name.Equals(group.ShortLabel, StringComparison.OrdinalIgnoreCase));
 
     private IEnumerable<StudyPlanGroup> GetFilteredGroups()
     {
@@ -340,7 +397,14 @@
         IsSubmitting = true;
         try
         {
-            await OnSubmit.InvokeAsync(Model);
+            var autoFolderName = UseAutoCreateWeekFolder && SelectedPlanGroup is not null
+                ? SelectedPlanGroup.Title
+                : null;
+            var autoFolderColor = UseAutoCreateWeekFolder && SelectedPlanGroup is not null
+                ? GetWeekColor(SelectedPlanGroup.Key)
+                : null;
+
+            await OnSubmit.InvokeAsync(new NewModuleSubmission(Model, autoFolderName, autoFolderColor));
         }
         catch (Exception ex)
         {
@@ -351,6 +415,19 @@
             IsSubmitting = false;
         }
     }
+
+    private static string GetWeekColor(string key) => key switch
+    {
+        "W1" => "#0078D4",
+        "W2" => "#0EA5E9",
+        "W3" => "#10B981",
+        "W4" => "#8B5CF6",
+        "W5" => "#F59E0B",
+        "W6" => "#EC4899",
+        "W7" => "#06B6D4",
+        "W8" => "#6366F1",
+        _ => "#64748B"
+    };
 
     private async Task CloseIfNotBusy()
     {

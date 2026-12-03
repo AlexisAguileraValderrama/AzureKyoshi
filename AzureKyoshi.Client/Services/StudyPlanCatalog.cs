@@ -14,7 +14,13 @@ public sealed record StudyPlanGroup(
     string Title,
     string Subtitle,
     string? FocusNote,
-    IReadOnlyList<StudyPlanItem> Items);
+    IReadOnlyList<StudyPlanItem> Items,
+    string FolderColorHex = "#0078D4");
+
+public sealed record NewModuleSubmission(
+    AzureKyoshi.Shared.Models.CreateStudyModuleRequest Request,
+    string? AutoCreateFolderName = null,
+    string? AutoCreateFolderColorHex = null);
 
 public static class StudyPlanCatalog
 {
