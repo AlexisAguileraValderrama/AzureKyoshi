@@ -198,6 +198,9 @@ namespace AzureKyoshi.Api.Data.Migrations
                     b.Property<bool>("RetrievedViaMcp")
                         .HasColumnType("bit");
 
+                    b.Property<int>("SortOrder")
+                        .HasColumnType("int");
+
                     b.Property<string>("SourceContent")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");

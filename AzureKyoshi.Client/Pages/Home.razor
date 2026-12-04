@@ -15,7 +15,8 @@
                   OnOpenCreateFolder="OpenCreateFolderModal"
                   OnEditFolder="OpenEditFolderModal"
                   OnDeleteFolder="DeleteFolderAsync"
-                  OnSelectModule="SelectModuleAsync" />
+                  OnSelectModule="SelectModuleAsync"
+                  OnReorderFolderModules="ReorderFolderModulesAsync" />
 
     @if (IsMobileSidebarOpen)
     {
@@ -58,7 +59,10 @@
         {
             <div class="global-banner error">
                 <span>@BannerError</span>
-                <button @onclick="() => BannerError = null">✕</button>
+                <div class="banner-actions">
+                    <button class="btn btn-secondary btn-sm" @onclick="LoadInitialDataAsync">↻ Retry</button>
+                    <button @onclick="() => BannerError = null">✕</button>
+                </div>
             </div>
         }
 
@@ -75,7 +79,7 @@
             {
                 <div class="loading-state">
                     <div class="boot-spinner"></div>
-                    <p class="muted">Loading your study workspace...</p>
+                    <p class="muted">@InitialLoadingMessage</p>
                 </div>
             }
             else if (IsLoadingModule)
@@ -276,6 +280,7 @@
 
     private string? BannerError { get; set; }
     private string? BannerNotice { get; set; }
+    private string InitialLoadingMessage { get; set; } = "Loading your study workspace...";
 
     private string AverageBestScoreDisplay
     {
@@ -288,26 +293,59 @@
 
     protected override async Task OnInitializedAsync()
     {
-        try
-        {
-            var statusTask = Api.GetStatusAsync();
-            var foldersTask = Api.GetFoldersAsync();
-            var modulesTask = Api.GetModulesAsync();
+        await LoadInitialDataAsync();
+    }
 
-            await Task.WhenAll(statusTask, foldersTask, modulesTask);
+    private async Task LoadInitialDataAsync()
+    {
+        IsLoadingInitial = true;
+        BannerError = null;
+        InitialLoadingMessage = "Loading your study workspace...";
+        StateHasChanged();
 
-            RuntimeStatus = statusTask.Result;
-            Folders = foldersTask.Result;
-            Modules = modulesTask.Result;
-        }
-        catch (Exception ex)
+        const int maxAttempts = 3;
+        Exception? lastError = null;
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            BannerError = $"Could not connect to the Azure Kyoshi API: {ex.Message}";
+            try
+            {
+                if (attempt == 2)
+                {
+                    InitialLoadingMessage = "Waking up Azure SQL Serverless database (first visit of the day takes ~30–45s)...";
+                    StateHasChanged();
+                }
+                else if (attempt == 3)
+                {
+                    InitialLoadingMessage = "Almost ready — finishing Azure SQL wake-up...";
+                    StateHasChanged();
+                }
+
+                RuntimeStatus ??= await Api.GetStatusAsync();
+                var foldersTask = Api.GetFoldersAsync();
+                var modulesTask = Api.GetModulesAsync();
+
+                await Task.WhenAll(foldersTask, modulesTask);
+
+                Folders = foldersTask.Result;
+                Modules = modulesTask.Result;
+                IsLoadingInitial = false;
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                if (attempt < maxAttempts)
+                {
+                    InitialLoadingMessage = "Waking up Azure SQL Serverless database — retrying automatically...";
+                    StateHasChanged();
+                    await Task.Delay(TimeSpan.FromSeconds(6));
+                }
+            }
         }
-        finally
-        {
-            IsLoadingInitial = false;
-        }
+
+        BannerError = $"Could not connect to the Azure Kyoshi API: {lastError?.Message}";
+        IsLoadingInitial = false;
     }
 
     private void GoToDashboard()
@@ -452,6 +490,31 @@
         catch (Exception ex)
         {
             BannerError = $"Could not move module: {ex.Message}";
+        }
+    }
+
+    private async Task ReorderFolderModulesAsync((Guid FolderId, List<Guid> OrderedModuleIds) reorder)
+    {
+        // Optimistic UI update so dragging or nudging feels instantaneous
+        var orderMap = reorder.OrderedModuleIds
+            .Select((id, idx) => (id, idx))
+            .ToDictionary(x => x.id, x => x.idx);
+
+        Modules = Modules
+            .Select(m => m.FolderId == reorder.FolderId && orderMap.TryGetValue(m.Id, out var newOrder)
+                ? m with { SortOrder = newOrder }
+                : m)
+            .ToList();
+        StateHasChanged();
+
+        try
+        {
+            await Api.ReorderFolderModulesAsync(reorder.FolderId, reorder.OrderedModuleIds);
+        }
+        catch (Exception ex)
+        {
+            BannerError = $"Could not save folder order: {ex.Message}";
+            await RefreshListsAsync();
         }
     }
 

@@ -212,7 +212,7 @@ $funcApp = az functionapp create `
     --runtime "dotnet-isolated" `
     --runtime-version "10.0" `
     --deployment-storage-auth-type "UserAssignedIdentity" `
-    --deployment-storage-auth-value $IdentityName `
+    --deployment-storage-auth-value $identityId `
     --output json | ConvertFrom-Json
 
 az functionapp identity assign `

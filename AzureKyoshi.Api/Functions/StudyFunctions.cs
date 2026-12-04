@@ -87,6 +87,22 @@ public sealed class StudyFunctions(
         return deleted ? new NoContentResult() : new NotFoundResult();
     }
 
+    [Function("ReorderFolderModules")]
+    public async Task<IActionResult> ReorderFolderModules(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "put", Route = "folders/{id:guid}/modules/order")] HttpRequest req,
+        Guid id,
+        CancellationToken ct)
+    {
+        var body = await ReadJsonAsync<ReorderFolderModulesRequest>(req, ct);
+        if (body is null || body.OrderedModuleIds.Count == 0)
+        {
+            return new BadRequestObjectResult("OrderedModuleIds is required.");
+        }
+
+        var updated = await workflowService.ReorderFolderModulesAsync(currentUser.UserId, id, body.OrderedModuleIds, ct);
+        return updated ? new NoContentResult() : new NotFoundResult();
+    }
+
     // --- Study Modules ---
 
     [Function("GetModules")]

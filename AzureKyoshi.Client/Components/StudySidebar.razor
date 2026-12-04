@@ -43,9 +43,9 @@
             }
             else
             {
-                @foreach (var folder in Folders)
+                @foreach (var folder in OrderedFolders)
                 {
-                    var folderModules = FilteredModules.Where(m => m.FolderId == folder.Id).ToList();
+                    var folderModules = GetOrderedFolderModules(folder.Id);
                     var isExpanded = ExpandedFolderIds.Contains(folder.Id) || !string.IsNullOrWhiteSpace(SearchTerm);
 
                     <div class="folder-block">
@@ -75,23 +75,66 @@
                                 }
                                 else
                                 {
-                                    @foreach (var mod in folderModules)
+                                    @for (var modIdx = 0; modIdx < folderModules.Count; modIdx++)
                                     {
-                                        <button class="module-nav-item @(SelectedModuleId == mod.Id ? "active" : "")"
-                                                @onclick="() => OnSelectModule.InvokeAsync(mod.Id)">
-                                            <span class="module-nav-title">@mod.Title</span>
-                                            <span class="module-nav-meta">
-                                                @if (!string.IsNullOrWhiteSpace(mod.CertificationCode))
-                                                {
-                                                    <span class="cert-mini">@mod.CertificationCode</span>
-                                                }
-                                                <span>@mod.QuizCount quiz@(mod.QuizCount == 1 ? "" : "zes")</span>
-                                                @if (mod.BestQuizScorePercent.HasValue)
-                                                {
-                                                    <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">@mod.BestQuizScorePercent%</span>
-                                                }
-                                            </span>
-                                        </button>
+                                        var mod = folderModules[modIdx];
+                                        var capturedIdx = modIdx;
+                                        var capturedFolderId = folder.Id;
+                                        var planEntry = StudyPlanCatalog.FindPlanEntry(mod.Title, mod.RequestedTopic);
+                                        var isDragTarget = DragOverModuleId == mod.Id && DraggingFolderId == folder.Id && DraggingModuleId != mod.Id;
+                                        var canReorder = string.IsNullOrWhiteSpace(SearchTerm) && folderModules.Count > 1;
+
+                                        <div class="module-nav-row @(isDragTarget ? "drag-over" : "") @(DraggingModuleId == mod.Id ? "dragging" : "")"
+                                             draggable="@(canReorder ? "true" : "false")"
+                                             @ondragstart="() => HandleDragStart(capturedFolderId, mod.Id)"
+                                             @ondragover:preventDefault="true"
+                                             @ondragenter="() => HandleDragEnter(capturedFolderId, mod.Id)"
+                                             @ondrop="() => HandleDropAsync(capturedFolderId, mod.Id)"
+                                             @ondragend="HandleDragEnd">
+                                            <button class="module-nav-item @(SelectedModuleId == mod.Id ? "active" : "")"
+                                                    @onclick="() => OnSelectModule.InvokeAsync(mod.Id)">
+                                                <span class="module-nav-title">
+                                                    @if (planEntry is not null)
+                                                    {
+                                                        <span class="sidebar-plan-num">#@planEntry.Value.Item.Number</span>
+                                                    }
+                                                    @mod.Title
+                                                </span>
+                                                <span class="module-nav-meta">
+                                                    @if (planEntry is not null && !string.IsNullOrWhiteSpace(planEntry.Value.Item.SubGroup))
+                                                    {
+                                                        <span class="sidebar-subtag @(planEntry.Value.Item.IsStretch ? "stretch" : "")">@planEntry.Value.Item.SubGroup</span>
+                                                    }
+                                                    else if (!string.IsNullOrWhiteSpace(mod.CertificationCode))
+                                                    {
+                                                        <span class="cert-mini">@mod.CertificationCode</span>
+                                                    }
+                                                    <span>@mod.QuizCount quiz@(mod.QuizCount == 1 ? "" : "zes")</span>
+                                                    @if (mod.BestQuizScorePercent.HasValue)
+                                                    {
+                                                        <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">@mod.BestQuizScorePercent%</span>
+                                                    }
+                                                </span>
+                                            </button>
+
+                                            @if (canReorder)
+                                            {
+                                                <div class="reorder-actions" title="Drag or click to reorder">
+                                                    <button type="button"
+                                                            class="mini-action"
+                                                            title="Move up"
+                                                            disabled="@(capturedIdx == 0)"
+                                                            @onclick="() => MoveFolderModuleAsync(capturedFolderId, capturedIdx, -1)"
+                                                            @onclick:stopPropagation="true">▲</button>
+                                                    <button type="button"
+                                                            class="mini-action"
+                                                            title="Move down"
+                                                            disabled="@(capturedIdx == folderModules.Count - 1)"
+                                                            @onclick="() => MoveFolderModuleAsync(capturedFolderId, capturedIdx, 1)"
+                                                            @onclick:stopPropagation="true">▼</button>
+                                                </div>
+                                            }
+                                        </div>
                                     }
                                 }
                             </div>
@@ -181,9 +224,13 @@
     [Parameter] public EventCallback<FolderDto> OnEditFolder { get; set; }
     [Parameter] public EventCallback<FolderDto> OnDeleteFolder { get; set; }
     [Parameter] public EventCallback<Guid> OnSelectModule { get; set; }
+    [Parameter] public EventCallback<(Guid FolderId, List<Guid> OrderedModuleIds)> OnReorderFolderModules { get; set; }
 
     private string SearchTerm { get; set; } = string.Empty;
     private HashSet<Guid> ExpandedFolderIds { get; } = [];
+    private Guid? DraggingModuleId { get; set; }
+    private Guid? DraggingFolderId { get; set; }
+    private Guid? DragOverModuleId { get; set; }
 
     protected override void OnParametersSet()
     {
@@ -195,6 +242,79 @@
                 ExpandedFolderIds.Add(folder.Id);
             }
         }
+    }
+
+    private IEnumerable<FolderDto> OrderedFolders =>
+        Folders
+            .OrderBy(f => StudyPlanCatalog.GetFolderSortOrder(f.Name))
+            .ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase);
+
+    private List<StudyModuleSummaryDto> GetOrderedFolderModules(Guid folderId) =>
+        FilteredModules
+            .Where(m => m.FolderId == folderId)
+            .OrderBy(m => m.SortOrder)
+            .ThenByDescending(m => m.CreatedAtUtc)
+            .ToList();
+
+    private void HandleDragStart(Guid folderId, Guid moduleId)
+    {
+        DraggingFolderId = folderId;
+        DraggingModuleId = moduleId;
+        DragOverModuleId = null;
+    }
+
+    private void HandleDragEnter(Guid folderId, Guid targetModuleId)
+    {
+        if (DraggingFolderId == folderId && DraggingModuleId != targetModuleId)
+        {
+            DragOverModuleId = targetModuleId;
+        }
+    }
+
+    private void HandleDragEnd()
+    {
+        DraggingFolderId = null;
+        DraggingModuleId = null;
+        DragOverModuleId = null;
+    }
+
+    private async Task HandleDropAsync(Guid folderId, Guid targetModuleId)
+    {
+        var draggedId = DraggingModuleId;
+        var sourceFolderId = DraggingFolderId;
+        HandleDragEnd();
+
+        if (!draggedId.HasValue || sourceFolderId != folderId || draggedId.Value == targetModuleId)
+        {
+            return;
+        }
+
+        var orderedIds = GetOrderedFolderModules(folderId).Select(m => m.Id).ToList();
+        var fromIdx = orderedIds.IndexOf(draggedId.Value);
+        var toIdx = orderedIds.IndexOf(targetModuleId);
+        if (fromIdx < 0 || toIdx < 0)
+        {
+            return;
+        }
+
+        orderedIds.RemoveAt(fromIdx);
+        orderedIds.Insert(toIdx, draggedId.Value);
+        await OnReorderFolderModules.InvokeAsync((folderId, orderedIds));
+    }
+
+    private async Task MoveFolderModuleAsync(Guid folderId, int currentIndex, int delta)
+    {
+        var orderedIds = GetOrderedFolderModules(folderId).Select(m => m.Id).ToList();
+        var targetIndex = currentIndex + delta;
+        if (currentIndex < 0 || currentIndex >= orderedIds.Count || targetIndex < 0 || targetIndex >= orderedIds.Count)
+        {
+            return;
+        }
+
+        var item = orderedIds[currentIndex];
+        orderedIds.RemoveAt(currentIndex);
+        orderedIds.Insert(targetIndex, item);
+        await OnReorderFolderModules.InvokeAsync((folderId, orderedIds));
     }
 
     private IEnumerable<StudyModuleSummaryDto> FilteredModules =>

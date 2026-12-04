@@ -43,7 +43,10 @@ builder.Services.AddDbContext<AzureKyoshiDbContext>(options =>
     if (resolvedProvider.UseSqlServer && !string.IsNullOrWhiteSpace(connectionString))
     {
         options.UseSqlServer(connectionString, sql =>
-            sql.EnableRetryOnFailure(maxRetryCount: 6, maxRetryDelay: TimeSpan.FromSeconds(15), errorNumbersToAdd: null));
+            sql.EnableRetryOnFailure(
+                maxRetryCount: 8,
+                maxRetryDelay: TimeSpan.FromSeconds(15),
+                errorNumbersToAdd: [40613, 40197, 40501, 49918, 49919, 49920]));
     }
     else
     {

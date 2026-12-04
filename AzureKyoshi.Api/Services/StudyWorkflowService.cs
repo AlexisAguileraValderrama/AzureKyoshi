@@ -17,6 +17,7 @@ public interface IStudyWorkflowService
     Task<StudyModuleDetailDto?> GetModuleDetailAsync(string userId, Guid moduleId, CancellationToken ct);
     Task<StudyModuleDetailDto> CreateStudyModuleAsync(string userId, CreateStudyModuleRequest request, CancellationToken ct);
     Task<StudyModuleSummaryDto?> MoveModuleAsync(string userId, Guid moduleId, Guid? folderId, CancellationToken ct);
+    Task<bool> ReorderFolderModulesAsync(string userId, Guid folderId, IReadOnlyList<Guid> orderedModuleIds, CancellationToken ct);
     Task<StudyModuleDetailDto?> RegenerateSummaryAsync(string userId, Guid moduleId, RegenerateSummaryRequest request, CancellationToken ct);
     Task<bool> DeleteModuleAsync(string userId, Guid moduleId, CancellationToken ct);
 
@@ -117,7 +118,8 @@ public sealed class StudyWorkflowService(
             .Include(m => m.Quizzes)
                 .ThenInclude(q => q.Attempts)
             .Include(m => m.QaMessages)
-            .OrderByDescending(m => m.CreatedAtUtc)
+            .OrderBy(m => m.SortOrder)
+            .ThenByDescending(m => m.CreatedAtUtc)
             .ToListAsync(ct);
 
         return modules.Select(MapSummaryDto).ToList();
@@ -178,11 +180,22 @@ public sealed class StudyWorkflowService(
             quizNumber: 1,
             ct);
 
+        var nextSortOrder = 0;
+        if (validFolderId.HasValue)
+        {
+            var maxOrder = await db.StudyModules
+                .Where(m => m.OwnerUserId == userId && m.FolderId == validFolderId.Value)
+                .Select(m => (int?)m.SortOrder)
+                .MaxAsync(ct);
+            nextSortOrder = (maxOrder ?? -1) + 1;
+        }
+
         var now = DateTime.UtcNow;
         var entity = new StudyModule
         {
             OwnerUserId = userId,
             FolderId = validFolderId,
+            SortOrder = nextSortOrder,
             Title = learnContent.ResolvedTitle,
             RequestedTopic = request.ModuleName.Trim(),
             CertificationCode = certCode,
@@ -245,19 +258,60 @@ public sealed class StudyWorkflowService(
             {
                 return null;
             }
+            var maxOrder = await db.StudyModules
+                .Where(m => m.OwnerUserId == userId && m.FolderId == folder.Id && m.Id != module.Id)
+                .Select(m => (int?)m.SortOrder)
+                .MaxAsync(ct);
+
             module.FolderId = folder.Id;
             module.Folder = folder;
+            module.SortOrder = (maxOrder ?? -1) + 1;
         }
         else
         {
             module.FolderId = null;
             module.Folder = null;
+            module.SortOrder = 0;
         }
 
         module.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
 
         return MapSummaryDto(module);
+    }
+
+    public async Task<bool> ReorderFolderModulesAsync(
+        string userId,
+        Guid folderId,
+        IReadOnlyList<Guid> orderedModuleIds,
+        CancellationToken ct)
+    {
+        var folderExists = await db.StudyFolders.AnyAsync(f => f.Id == folderId && f.OwnerUserId == userId, ct);
+        if (!folderExists)
+        {
+            return false;
+        }
+
+        var folderModules = await db.StudyModules
+            .Where(m => m.OwnerUserId == userId && m.FolderId == folderId)
+            .ToListAsync(ct);
+
+        var orderLookup = new Dictionary<Guid, int>();
+        for (var i = 0; i < orderedModuleIds.Count; i++)
+        {
+            orderLookup.TryAdd(orderedModuleIds[i], i);
+        }
+
+        var tailOrder = orderLookup.Count;
+        foreach (var mod in folderModules.OrderBy(m => m.SortOrder).ThenByDescending(m => m.CreatedAtUtc))
+        {
+            mod.SortOrder = orderLookup.TryGetValue(mod.Id, out var explicitIndex)
+                ? explicitIndex
+                : tailOrder++;
+        }
+
+        await db.SaveChangesAsync(ct);
+        return true;
     }
 
     public async Task<StudyModuleDetailDto?> RegenerateSummaryAsync(
@@ -474,6 +528,7 @@ public sealed class StudyWorkflowService(
             m.CertificationCode,
             m.FolderId,
             m.Folder?.Name,
+            m.SortOrder,
             m.CreatedAtUtc,
             m.Quizzes.Count,
             bestScore,

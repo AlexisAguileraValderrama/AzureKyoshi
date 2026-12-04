@@ -9,6 +9,7 @@ public sealed record StudyModuleSummaryDto(
     string? CertificationCode,
     Guid? FolderId,
     string? FolderName,
+    int SortOrder,
     DateTime CreatedAtUtc,
     int QuizCount,
     int? BestQuizScorePercent,
@@ -54,6 +55,11 @@ public sealed class CreateStudyModuleRequest
 public sealed class MoveModuleRequest
 {
     public Guid? FolderId { get; set; }
+}
+
+public sealed class ReorderFolderModulesRequest
+{
+    public List<Guid> OrderedModuleIds { get; set; } = [];
 }
 
 public sealed class RegenerateSummaryRequest

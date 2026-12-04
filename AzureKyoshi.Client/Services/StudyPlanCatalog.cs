@@ -202,4 +202,48 @@ public static class StudyPlanCatalog
     ];
 
     public static int TotalModuleCount => Ai103Groups.Sum(g => g.Items.Count);
+
+    public static int GetFolderSortOrder(string? folderName)
+    {
+        if (string.IsNullOrWhiteSpace(folderName))
+        {
+            return int.MaxValue;
+        }
+
+        for (var i = 0; i < Ai103Groups.Count; i++)
+        {
+            var g = Ai103Groups[i];
+            if (folderName.Equals(g.Title, StringComparison.OrdinalIgnoreCase) ||
+                folderName.Equals(g.ShortLabel, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return int.MaxValue;
+    }
+
+    public static (int GroupIndex, int ItemIndex, StudyPlanGroup Group, StudyPlanItem Item)? FindPlanEntry(
+        string? title,
+        string? requestedTopic)
+    {
+        for (var gIdx = 0; gIdx < Ai103Groups.Count; gIdx++)
+        {
+            var group = Ai103Groups[gIdx];
+            for (var iIdx = 0; iIdx < group.Items.Count; iIdx++)
+            {
+                var item = group.Items[iIdx];
+                if ((!string.IsNullOrWhiteSpace(requestedTopic) &&
+                     requestedTopic.Equals(item.Title, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(title) &&
+                     (title.Equals(item.Title, StringComparison.OrdinalIgnoreCase) ||
+                      title.Contains(item.Title, StringComparison.OrdinalIgnoreCase))))
+                {
+                    return (gIdx, iIdx, group, item);
+                }
+            }
+        }
+
+        return null;
+    }
 }

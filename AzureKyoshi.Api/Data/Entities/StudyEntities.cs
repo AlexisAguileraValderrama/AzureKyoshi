@@ -18,6 +18,7 @@ public sealed class StudyModule
     public string OwnerUserId { get; set; } = string.Empty;
     public Guid? FolderId { get; set; }
     public StudyFolder? Folder { get; set; }
+    public int SortOrder { get; set; }
 
     public string Title { get; set; } = string.Empty;
     public string RequestedTopic { get; set; } = string.Empty;
