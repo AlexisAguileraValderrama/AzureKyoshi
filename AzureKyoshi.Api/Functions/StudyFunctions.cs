@@ -147,6 +147,22 @@ public sealed class StudyFunctions(
         return updated is null ? new NotFoundResult() : new OkObjectResult(updated);
     }
 
+    [Function("SetExerciseCompleted")]
+    public async Task<IActionResult> SetExerciseCompleted(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "patch", Route = "modules/{id:guid}/exercise")] HttpRequest req,
+        Guid id,
+        CancellationToken ct)
+    {
+        var body = await ReadJsonAsync<SetExerciseCompletedRequest>(req, ct);
+        if (body is null)
+        {
+            return new BadRequestObjectResult("Completed flag is required.");
+        }
+
+        var updated = await workflowService.SetExerciseCompletedAsync(currentUser.UserId, id, body.Completed, ct);
+        return updated is null ? new NotFoundResult() : new OkObjectResult(updated);
+    }
+
     [Function("RegenerateSummary")]
     public async Task<IActionResult> RegenerateSummary(
         [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "modules/{id:guid}/summary/regenerate")] HttpRequest req,

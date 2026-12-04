@@ -167,6 +167,9 @@ namespace AzureKyoshi.Api.Data.Migrations
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("datetime2");
 
+                    b.Property<bool>("ExerciseCompleted")
+                        .HasColumnType("bit");
+
                     b.Property<string>("ExerciseTitle")
                         .HasMaxLength(250)
                         .HasColumnType("nvarchar(250)");

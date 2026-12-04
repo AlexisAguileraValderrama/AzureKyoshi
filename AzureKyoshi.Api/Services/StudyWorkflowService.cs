@@ -17,6 +17,7 @@ public interface IStudyWorkflowService
     Task<StudyModuleDetailDto?> GetModuleDetailAsync(string userId, Guid moduleId, CancellationToken ct);
     Task<StudyModuleDetailDto> CreateStudyModuleAsync(string userId, CreateStudyModuleRequest request, CancellationToken ct);
     Task<StudyModuleSummaryDto?> MoveModuleAsync(string userId, Guid moduleId, Guid? folderId, CancellationToken ct);
+    Task<StudyModuleSummaryDto?> SetExerciseCompletedAsync(string userId, Guid moduleId, bool completed, CancellationToken ct);
     Task<bool> ReorderFolderModulesAsync(string userId, Guid folderId, IReadOnlyList<Guid> orderedModuleIds, CancellationToken ct);
     Task<StudyModuleDetailDto?> RegenerateSummaryAsync(string userId, Guid moduleId, RegenerateSummaryRequest request, CancellationToken ct);
     Task<bool> DeleteModuleAsync(string userId, Guid moduleId, CancellationToken ct);
@@ -280,6 +281,31 @@ public sealed class StudyWorkflowService(
         return MapSummaryDto(module);
     }
 
+    public async Task<StudyModuleSummaryDto?> SetExerciseCompletedAsync(
+        string userId,
+        Guid moduleId,
+        bool completed,
+        CancellationToken ct)
+    {
+        var module = await db.StudyModules
+            .Include(m => m.Folder)
+            .Include(m => m.Quizzes)
+                .ThenInclude(q => q.Attempts)
+            .Include(m => m.QaMessages)
+            .FirstOrDefaultAsync(m => m.Id == moduleId && m.OwnerUserId == userId, ct);
+
+        if (module is null)
+        {
+            return null;
+        }
+
+        module.ExerciseCompleted = completed;
+        module.UpdatedAtUtc = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+
+        return MapSummaryDto(module);
+    }
+
     public async Task<bool> ReorderFolderModulesAsync(
         string userId,
         Guid folderId,
@@ -529,6 +555,8 @@ public sealed class StudyWorkflowService(
             m.FolderId,
             m.Folder?.Name,
             m.SortOrder,
+            !string.IsNullOrWhiteSpace(m.ExerciseUrl),
+            m.ExerciseCompleted,
             m.CreatedAtUtc,
             m.Quizzes.Count,
             bestScore,
@@ -558,6 +586,7 @@ public sealed class StudyWorkflowService(
             m.ModuleUrl,
             m.ExerciseUrl,
             m.ExerciseTitle,
+            m.ExerciseCompleted,
             m.SummaryMarkdown,
             sources,
             m.GeneratedWithFoundryAi,

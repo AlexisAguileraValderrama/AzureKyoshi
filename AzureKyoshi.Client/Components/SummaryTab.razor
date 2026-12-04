@@ -12,9 +12,22 @@
             <span class="meta-timestamp">Updated @Module.UpdatedAtUtc.ToLocalTime().ToString("MMM d, yyyy · h:mm tt")</span>
         </div>
 
-        <button class="btn btn-secondary btn-sm" @onclick="() => ShowRegenerate = !ShowRegenerate" disabled="@IsRegenerating">
-            @(ShowRegenerate ? "Hide Refine" : "↻ Refine Summary")
-        </button>
+        <div class="summary-meta-actions">
+            @if (string.IsNullOrWhiteSpace(Module.ExerciseUrl))
+            {
+                <button type="button"
+                        class="btn btn-sm @(Module.ExerciseCompleted ? "btn-exercise-done" : "btn-secondary")"
+                        @onclick="ToggleExerciseAsync"
+                        disabled="@IsTogglingExercise"
+                        title="Manually track whether you completed the hands-on exercise">
+                    @(Module.ExerciseCompleted ? "✓ Exercise Done" : "☐ Mark Exercise Done")
+                </button>
+            }
+
+            <button class="btn btn-secondary btn-sm" @onclick="() => ShowRegenerate = !ShowRegenerate" disabled="@IsRegenerating">
+                @(ShowRegenerate ? "Hide Refine" : "↻ Refine Summary")
+            </button>
+        </div>
     </div>
 
     @if (ShowRegenerate)
@@ -51,14 +64,23 @@
 
             @if (!string.IsNullOrWhiteSpace(Module.ExerciseUrl))
             {
-                <a class="learn-link-card exercise-link" href="@Module.ExerciseUrl" target="_blank" rel="noopener noreferrer">
-                    <div class="learn-link-icon">🧪</div>
-                    <div class="learn-link-body">
-                        <span class="learn-link-kicker">Hands-On Exercise</span>
-                        <span class="learn-link-title">@(string.IsNullOrWhiteSpace(Module.ExerciseTitle) ? "Open Module Exercise" : Module.ExerciseTitle) ↗</span>
-                        <span class="learn-link-url">@Module.ExerciseUrl</span>
-                    </div>
-                </a>
+                <div class="learn-link-card exercise-link @(Module.ExerciseCompleted ? "completed" : "")">
+                    <a class="learn-link-main" href="@Module.ExerciseUrl" target="_blank" rel="noopener noreferrer">
+                        <div class="learn-link-icon">🧪</div>
+                        <div class="learn-link-body">
+                            <span class="learn-link-kicker">Hands-On Exercise</span>
+                            <span class="learn-link-title">@(string.IsNullOrWhiteSpace(Module.ExerciseTitle) ? "Open Module Exercise" : Module.ExerciseTitle) ↗</span>
+                            <span class="learn-link-url">@Module.ExerciseUrl</span>
+                        </div>
+                    </a>
+                    <button type="button"
+                            class="exercise-check-btn @(Module.ExerciseCompleted ? "done" : "")"
+                            @onclick="ToggleExerciseAsync"
+                            disabled="@IsTogglingExercise"
+                            title="@(Module.ExerciseCompleted ? "Mark exercise as not done" : "Mark exercise as completed")">
+                        @(Module.ExerciseCompleted ? "✓ Done" : "☐ Mark Done")
+                    </button>
+                </div>
             }
         </div>
     }
@@ -98,12 +120,27 @@
 @code {
     [Parameter, EditorRequired] public StudyModuleDetailDto Module { get; set; } = null!;
     [Parameter] public EventCallback<string?> OnRegenerateSummary { get; set; }
+    [Parameter] public EventCallback<bool> OnToggleExercise { get; set; }
     [Parameter] public EventCallback OnGoToQuizzes { get; set; }
     [Parameter] public EventCallback OnGoToQa { get; set; }
 
     private bool ShowRegenerate { get; set; }
     private string? FocusInstructions { get; set; }
     private bool IsRegenerating { get; set; }
+    private bool IsTogglingExercise { get; set; }
+
+    private async Task ToggleExerciseAsync()
+    {
+        IsTogglingExercise = true;
+        try
+        {
+            await OnToggleExercise.InvokeAsync(!Module.ExerciseCompleted);
+        }
+        finally
+        {
+            IsTogglingExercise = false;
+        }
+    }
 
     private async Task RegenerateAsync()
     {

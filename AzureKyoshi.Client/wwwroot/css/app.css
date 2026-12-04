@@ -514,6 +514,120 @@ html, body {
     color: #FBBF24;
 }
 
+.exercise-mini {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+
+.exercise-mini.done {
+    background: rgba(16, 185, 129, 0.24);
+    color: #34D399;
+}
+
+.exercise-mini.pending {
+    background: rgba(148, 163, 184, 0.18);
+    color: #CBD5E1;
+}
+
+.exercise-mini.pending:hover {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6EE7B7;
+}
+
+.card-footer-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.exercise-card-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 99px;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    transition: all 0.12s ease;
+}
+
+.exercise-card-badge.done {
+    background: var(--success-bg);
+    color: var(--success);
+    border-color: rgba(5, 150, 105, 0.35);
+}
+
+.exercise-card-badge.pending {
+    background: var(--surface-subtle);
+    color: var(--text-muted);
+}
+
+.exercise-card-badge.pending:hover {
+    border-color: var(--success);
+    color: var(--success);
+}
+
+.summary-meta-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.btn-exercise-done {
+    background: var(--success-bg);
+    color: var(--success);
+    border-color: rgba(5, 150, 105, 0.35);
+}
+
+.learn-link-main {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: 1;
+    min-width: 0;
+    text-decoration: none;
+    color: inherit;
+}
+
+.learn-link-card.exercise-link.completed {
+    background: var(--success-bg);
+}
+
+.exercise-check-btn {
+    flex-shrink: 0;
+    border-radius: 99px;
+    padding: 6px 12px;
+    font-family: inherit;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--text);
+    transition: all 0.12s ease;
+}
+
+.exercise-check-btn:hover:not(:disabled) {
+    border-color: var(--success);
+    color: var(--success);
+}
+
+.exercise-check-btn.done {
+    background: var(--success);
+    border-color: var(--success);
+    color: #FFFFFF;
+}
+
+.exercise-check-btn.done:hover:not(:disabled) {
+    opacity: 0.9;
+    color: #FFFFFF;
+}
+
 .sidebar-footer {
     padding: 12px 14px;
     border-top: 1px solid var(--sidebar-border);

@@ -51,6 +51,16 @@ public sealed class StudyApiClient(HttpClient http)
         return (await response.Content.ReadFromJsonAsync<StudyModuleSummaryDto>(ct))!;
     }
 
+    public async Task<StudyModuleSummaryDto> SetExerciseCompletedAsync(Guid moduleId, bool completed, CancellationToken ct = default)
+    {
+        var response = await http.PatchAsJsonAsync(
+            $"api/modules/{moduleId}/exercise",
+            new SetExerciseCompletedRequest { Completed = completed },
+            ct);
+        await EnsureSuccessWithMessageAsync(response, ct);
+        return (await response.Content.ReadFromJsonAsync<StudyModuleSummaryDto>(ct))!;
+    }
+
     public async Task ReorderFolderModulesAsync(Guid folderId, List<Guid> orderedModuleIds, CancellationToken ct = default)
     {
         var response = await http.PutAsJsonAsync(

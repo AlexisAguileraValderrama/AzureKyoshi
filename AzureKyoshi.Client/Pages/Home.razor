@@ -16,7 +16,8 @@
                   OnEditFolder="OpenEditFolderModal"
                   OnDeleteFolder="DeleteFolderAsync"
                   OnSelectModule="SelectModuleAsync"
-                  OnReorderFolderModules="ReorderFolderModulesAsync" />
+                  OnReorderFolderModules="ReorderFolderModulesAsync"
+                  OnToggleExercise="ToggleExerciseCompletedAsync" />
 
     @if (IsMobileSidebarOpen)
     {
@@ -149,10 +150,22 @@
                                         <h3>@mod.Title</h3>
                                         <div class="module-card-footer">
                                             <span>@mod.QuizCount quiz@(mod.QuizCount == 1 ? "" : "zes") · @mod.QaMessageCount Q&amp;A</span>
-                                            @if (mod.BestQuizScorePercent.HasValue)
-                                            {
-                                                <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">Best: @mod.BestQuizScorePercent%</span>
-                                            }
+                                            <div class="card-footer-badges">
+                                                @if (mod.HasExercise || mod.ExerciseCompleted)
+                                                {
+                                                    <span role="button"
+                                                          class="exercise-card-badge @(mod.ExerciseCompleted ? "done" : "pending")"
+                                                          title="@(mod.ExerciseCompleted ? "Exercise completed (click to unmark)" : "Mark exercise done")"
+                                                          @onclick="() => ToggleExerciseCompletedAsync((mod.Id, !mod.ExerciseCompleted))"
+                                                          @onclick:stopPropagation="true">
+                                                        @(mod.ExerciseCompleted ? "✓ Exercise Done" : "☐ Exercise")
+                                                    </span>
+                                                }
+                                                @if (mod.BestQuizScorePercent.HasValue)
+                                                {
+                                                    <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">Best: @mod.BestQuizScorePercent%</span>
+                                                }
+                                            </div>
                                         </div>
                                     </button>
                                 }
@@ -227,6 +240,7 @@
                         {
                             <SummaryTab Module="ActiveModule"
                                         OnRegenerateSummary="RegenerateSummaryAsync"
+                                        OnToggleExercise="completed => ToggleExerciseCompletedAsync((ActiveModule.Id, completed))"
                                         OnGoToQuizzes="() => CurrentTab = StudyTab.Quizzes"
                                         OnGoToQa="() => CurrentTab = StudyTab.Qa" />
                         }
@@ -515,6 +529,34 @@
         {
             BannerError = $"Could not save folder order: {ex.Message}";
             await RefreshListsAsync();
+        }
+    }
+
+    private async Task ToggleExerciseCompletedAsync((Guid ModuleId, bool Completed) change)
+    {
+        // Optimistic UI update across sidebar, dashboard cards, and active module
+        Modules = Modules
+            .Select(m => m.Id == change.ModuleId ? m with { ExerciseCompleted = change.Completed } : m)
+            .ToList();
+
+        if (ActiveModule?.Id == change.ModuleId)
+        {
+            ActiveModule = ActiveModule with { ExerciseCompleted = change.Completed };
+        }
+        StateHasChanged();
+
+        try
+        {
+            await Api.SetExerciseCompletedAsync(change.ModuleId, change.Completed);
+        }
+        catch (Exception ex)
+        {
+            BannerError = $"Could not update exercise status: {ex.Message}";
+            await RefreshListsAsync();
+            if (ActiveModule?.Id == change.ModuleId)
+            {
+                ActiveModule = await Api.GetModuleDetailAsync(change.ModuleId);
+            }
         }
     }
 

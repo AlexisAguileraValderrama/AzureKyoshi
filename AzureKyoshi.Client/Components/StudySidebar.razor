@@ -114,6 +114,16 @@
                                                     {
                                                         <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">@mod.BestQuizScorePercent%</span>
                                                     }
+                                                    @if (mod.HasExercise || mod.ExerciseCompleted)
+                                                    {
+                                                        <span role="button"
+                                                              class="exercise-mini @(mod.ExerciseCompleted ? "done" : "pending")"
+                                                              title="@(mod.ExerciseCompleted ? "Exercise completed (click to unmark)" : "Exercise not completed (click to mark done)")"
+                                                              @onclick="() => OnToggleExercise.InvokeAsync((mod.Id, !mod.ExerciseCompleted))"
+                                                              @onclick:stopPropagation="true">
+                                                            @(mod.ExerciseCompleted ? "✓ Lab" : "☐ Lab")
+                                                        </span>
+                                                    }
                                                 </span>
                                             </button>
 
@@ -176,6 +186,16 @@
                                 {
                                     <span class="score-mini @(mod.BestQuizScorePercent >= 70 ? "pass" : "warn")">@mod.BestQuizScorePercent%</span>
                                 }
+                                @if (mod.HasExercise || mod.ExerciseCompleted)
+                                {
+                                    <span role="button"
+                                          class="exercise-mini @(mod.ExerciseCompleted ? "done" : "pending")"
+                                          title="@(mod.ExerciseCompleted ? "Exercise completed (click to unmark)" : "Exercise not completed (click to mark done)")"
+                                          @onclick="() => OnToggleExercise.InvokeAsync((mod.Id, !mod.ExerciseCompleted))"
+                                          @onclick:stopPropagation="true">
+                                        @(mod.ExerciseCompleted ? "✓ Lab" : "☐ Lab")
+                                    </span>
+                                }
                             </span>
                         </button>
                     }
@@ -225,6 +245,7 @@
     [Parameter] public EventCallback<FolderDto> OnDeleteFolder { get; set; }
     [Parameter] public EventCallback<Guid> OnSelectModule { get; set; }
     [Parameter] public EventCallback<(Guid FolderId, List<Guid> OrderedModuleIds)> OnReorderFolderModules { get; set; }
+    [Parameter] public EventCallback<(Guid ModuleId, bool Completed)> OnToggleExercise { get; set; }
 
     private string SearchTerm { get; set; } = string.Empty;
     private HashSet<Guid> ExpandedFolderIds { get; } = [];

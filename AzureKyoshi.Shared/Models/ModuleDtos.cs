@@ -10,6 +10,8 @@ public sealed record StudyModuleSummaryDto(
     Guid? FolderId,
     string? FolderName,
     int SortOrder,
+    bool HasExercise,
+    bool ExerciseCompleted,
     DateTime CreatedAtUtc,
     int QuizCount,
     int? BestQuizScorePercent,
@@ -29,6 +31,7 @@ public sealed record StudyModuleDetailDto(
     string? ModuleUrl,
     string? ExerciseUrl,
     string? ExerciseTitle,
+    bool ExerciseCompleted,
     string SummaryMarkdown,
     List<StudyModuleSourceDto> Sources,
     bool GeneratedWithFoundryAi,
@@ -60,6 +63,11 @@ public sealed class MoveModuleRequest
 public sealed class ReorderFolderModulesRequest
 {
     public List<Guid> OrderedModuleIds { get; set; } = [];
+}
+
+public sealed class SetExerciseCompletedRequest
+{
+    public bool Completed { get; set; }
 }
 
 public sealed class RegenerateSummaryRequest
